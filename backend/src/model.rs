@@ -114,6 +114,194 @@ pub struct SimInfo {
     pub phone_number: Option<String>,
 }
 
+// ------------------------------------------------------------------ calls
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CallDirection {
+    In,
+    Out,
+}
+
+impl CallDirection {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            CallDirection::In => "in",
+            CallDirection::Out => "out",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CallState {
+    /// Outbound call requested via the API, not yet placed by Android.
+    Queued,
+    /// Outbound call being placed / connecting.
+    Dialing,
+    /// Incoming call ringing.
+    Ringing,
+    Active,
+    Held,
+    Ended,
+    Missed,
+    Rejected,
+    Failed,
+}
+
+impl CallState {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            CallState::Queued => "queued",
+            CallState::Dialing => "dialing",
+            CallState::Ringing => "ringing",
+            CallState::Active => "active",
+            CallState::Held => "held",
+            CallState::Ended => "ended",
+            CallState::Missed => "missed",
+            CallState::Rejected => "rejected",
+            CallState::Failed => "failed",
+        }
+    }
+    pub fn parse(s: &str) -> Option<Self> {
+        Some(match s {
+            "queued" => CallState::Queued,
+            "dialing" => CallState::Dialing,
+            "ringing" => CallState::Ringing,
+            "active" => CallState::Active,
+            "held" => CallState::Held,
+            "ended" => CallState::Ended,
+            "missed" => CallState::Missed,
+            "rejected" => CallState::Rejected,
+            "failed" => CallState::Failed,
+            _ => return None,
+        })
+    }
+    pub fn is_terminal(self) -> bool {
+        matches!(self, CallState::Ended | CallState::Missed | CallState::Rejected | CallState::Failed)
+    }
+}
+
+/// One phone call tracked by the local core. Created by the API (outbound),
+/// reported by the Android frontend (live events) or imported from the
+/// system call log (history backfill, `source == "call_log"`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Call {
+    pub id: String,
+    pub direction: CallDirection,
+    /// Remote number; empty string when unknown / withheld.
+    #[serde(default)]
+    pub peer: String,
+    pub state: CallState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sim_slot: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subscription_id: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub carrier: Option<String>,
+    /// Start of the call: when it started ringing (in) or was placed (out).
+    pub timestamp_ms: i64,
+    pub created_at_ms: i64,
+    pub updated_at_ms: i64,
+    /// When the call first became active (answered / connected).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub connected_at_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ended_at_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_sec: Option<i64>,
+    /// Mute state reported by the default-dialer InCallService.
+    #[serde(default)]
+    pub muted: bool,
+    /// api | device | incall | call_log | simulate
+    #[serde(default)]
+    pub source: String,
+    /// Android CallLog provider row id when imported.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_id: Option<i64>,
+    /// e.g. local_hangup, remote_hangup, rejected, missed, canceled, voicemail.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub disconnect_cause: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub error: String,
+}
+
+/// A control command queued for the Android frontend (the Rust core never
+/// touches telephony directly). Actions: place, answer, reject, hangup,
+/// hold, unhold, mute, unmute, route, dtmf.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CallCommand {
+    pub id: String,
+    pub call_id: String,
+    pub action: String,
+    /// Destination number (place), route name (route) or digits (dtmf).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub arg: String,
+    /// SIM slot / subscription for `place` (resolved from the call record).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sim_slot: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subscription_id: Option<i64>,
+    /// pending | dispatched | done | failed
+    pub state: String,
+    pub created_at_ms: i64,
+    pub updated_at_ms: i64,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub detail: String,
+}
+
+/// Runtime telephony capabilities reported by the Android frontend.
+/// Never persisted; defaults to "nothing available" until pushed over JNI.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct PhoneState {
+    #[serde(default)]
+    pub default_dialer: bool,
+    #[serde(default)]
+    pub can_place_calls: bool,
+    #[serde(default)]
+    pub can_answer_calls: bool,
+    #[serde(default)]
+    pub can_read_call_log: bool,
+}
+
+/// Incoming call event/update from Android (JNI) or dev simulation. Every
+/// field is optional: with `id` it is a partial update; without `id` the
+/// core merges it into a compatible live call or creates a new record.
+/// `source == "call_log"` marks a historical call-log row (dedup + backfill).
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct CallEventIn {
+    #[serde(default)]
+    pub id: Option<String>,
+    #[serde(default)]
+    pub direction: Option<CallDirection>,
+    #[serde(default)]
+    pub peer: Option<String>,
+    #[serde(default)]
+    pub state: Option<CallState>,
+    #[serde(default, rename = "simSlot", alias = "sim_slot")]
+    pub sim_slot: Option<i64>,
+    #[serde(default, rename = "subscriptionId", alias = "subscription_id")]
+    pub subscription_id: Option<i64>,
+    #[serde(default)]
+    pub carrier: Option<String>,
+    #[serde(default, rename = "timestampMs", alias = "timestamp_ms")]
+    pub timestamp_ms: Option<i64>,
+    #[serde(default, rename = "endedAtMs", alias = "ended_at_ms")]
+    pub ended_at_ms: Option<i64>,
+    #[serde(default, rename = "durationSec", alias = "duration_sec")]
+    pub duration_sec: Option<i64>,
+    #[serde(default)]
+    pub source: Option<String>,
+    #[serde(default, rename = "providerId", alias = "provider_id")]
+    pub provider_id: Option<i64>,
+    #[serde(default, rename = "disconnectCause", alias = "disconnect_cause")]
+    pub disconnect_cause: Option<String>,
+    #[serde(default)]
+    pub error: Option<String>,
+    #[serde(default)]
+    pub muted: Option<bool>,
+}
+
 /// Audit / event log entry. Never contains full SMS bodies by default.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Event {

@@ -1,21 +1,22 @@
 # SMS Gateway (Fully Local)
 
-A self-hosted SMS gateway for Android with a Rust core — the same core job as
-"SMS Gateway for Android", but **completely local**:
+A self-hosted SMS **and call** gateway for Android with a Rust core — the
+same core job as "SMS Gateway for Android", but **completely local**:
 
 - No cloud server, no relay, no Firebase/FCM, no accounts.
 - No analytics, telemetry, or crash reporting. No third-party SDKs at all.
 - Works with **all internet connectivity blocked**.
-- Your SMS never leave your phone except to destinations *you* configure
-  (your own LAN clients) and the SMS network itself.
+- Your SMS and call data never leave your phone except to destinations *you*
+  configure (your own LAN clients) and the telephony network itself.
 
 ```
 ┌──────────────────────────── Android phone ────────────────────────────┐
-│  Kotlin: SmsReceiver · SmsManager (dual-SIM) · foreground service     │
+│  Kotlin: SmsReceiver · SmsManager (dual-SIM) · call monitor/poller    │
+│          optional default dialer (InCallService + dial pad)           │
 │          Keystore credentials · NetworkInterface enumeration          │
 │                              │ JNI (JSON)                             │
 │  Rust core: HTTPS API · auth · per-interface listeners · discovery    │
-│             message store/queue · audit log · TLS (self-signed)       │
+│             message + call store/queue · audit log · TLS (self-signed)│
 └────────────────────────────────────────────────────────────────────────┘
         │  Wi-Fi LAN        │ Tailscale       │ ZeroTier     │ Ethernet
         ▼                   ▼                 ▼              ▼
@@ -26,8 +27,18 @@ A self-hosted SMS gateway for Android with a Rust core — the same core job as
 
 - **Receive + send SMS** through the phone's SIM(s), including dual-SIM slot
   selection (`simSlot`) and sent/delivery status where Android exposes it.
-- **Authenticated local API** (`/api/v1`, OpenAPI included) with messages
-  list/filter/pagination, an SSE event stream, SIM info, diagnostics.
+- **Calls (optional, honest about Android limits):** relay live call events
+  (ringing/active/ended/missed/rejected, caller number when Android exposes
+  it) and place, answer, reject or end calls via the local API. With
+  `READ_CALL_LOG` the phone's call history is backfilled like SMS history.
+  An **optional user-selected default-dialer mode** (`InCallService` + dial
+  pad) adds the in-call screen plus hold, mute, speaker/Bluetooth routing and
+  DTMF. Everything except those last controls works *without* being the
+  default dialer. **Cellular call audio is never streamed** — Android offers
+  no public API to capture in-call audio for a normal app; audio stays on the
+  phone. Emergency numbers and MMI/service codes are refused by the API.
+- **Authenticated local API** (`/api/v1`, OpenAPI included) with messages and
+  calls list/filter/pagination, an SSE event stream, SIM info, diagnostics.
 - **Credentials generated on first run** (random username, strong password,
   bearer token), stored encrypted in Android Keystore, shown in the app with
   copy/regenerate controls.
@@ -40,8 +51,8 @@ A self-hosted SMS gateway for Android with a Rust core — the same core job as
 - **HTTPS** with a locally generated self-signed certificate and a SHA-256
   fingerprint shown in the app for pinning.
 - **Minimal UI** with three tabs — **Gateway** (local server status,
-  Start/Stop, API access), **Settings** (server, network, messages,
-  permissions, battery, appearance, security) and **Logs** (messages,
+  Start/Stop, API access), **Settings** (server, network, messages, calls,
+  permissions, battery, appearance, security) and **Logs** (messages, calls,
   diagnostics, service log). Dark theme by default, light theme optional in
   *Settings → Appearance*; native toggle switches for every option.
 - **Older messages via the API**: messages received while the gateway was off
@@ -65,15 +76,23 @@ A self-hosted SMS gateway for Android with a Rust core — the same core job as
    granted and does not prompt on launch.
 2. Install on the phone, open *Settings → Permissions → Grant permissions*
    (or press **Start Gateway**, which asks for them), grant SMS + Phone
-   permissions (plus *Read SMS history* if you want older inbox messages
-   backfilled), then press **Start Gateway** on the Gateway tab.
+   permissions plus the optional call permissions (*Place calls*,
+   *Answer / end calls*, *Caller ID + call history*) and *Read SMS history*
+   if you want older inbox messages backfilled, then press **Start Gateway**
+   on the Gateway tab. SMS needs `RECEIVE_SMS` + `SEND_SMS`; everything call
+   related is optional and fails with clear `error`/detail messages when a
+   permission is missing.
+   - **Optional default-dialer mode:** *Settings → Calls → Set as default
+     dialer* opens the system role prompt (`RoleManager` on Android 10+,
+     "change default dialer" on Android 8–9). This is the only moment the
+     app asks for the role; without it the app never becomes the dialer and
+     still relays call events and places/answers/rejects/ends calls.
    - **Android 13+ sideloaded install:** Android may grey out the **SMS**
-     permission ("Restricted setting") for apps installed from an APK file —
-     this gates **both** receiving (`RECEIVE_SMS`) and sending (`SEND_SMS`).
-     Fix: *Settings → Apps → SMS Gateway → ⋮ (top-right) → Allow restricted
-     settings* (authenticate), then *Permissions → SMS → Allow*. Installing
-     via `adb install smsgateway-release.apk` usually avoids both this
-     grey-out and Play Protect's sideload block.
+     and **call log / call** permissions ("Restricted setting") for apps
+     installed from an APK file. Fix: *Settings → Apps → SMS Gateway → ⋮
+     (top-right) → Allow restricted settings* (authenticate), then grant the
+     permissions. Installing via `adb install smsgateway-release.apk` usually
+     avoids both this grey-out and Play Protect's sideload block.
 3. Copy username/password (or token) from the app.
 4. Enable the interfaces you want clients to use (Wi-Fi is on by default;
    VPNs like Tailscale/ZeroTier are off until you enable them).
@@ -91,6 +110,11 @@ Or with curl (note `-k` for the self-signed cert):
 
 ```bash
 curl -k -u user-xxxx:'password' https://192.168.1.50:8080/api/v1/messages
+
+# place a call and follow its state
+curl -k -u user-xxxx:'password' -X POST https://192.168.1.50:8080/api/v1/calls \
+  -H 'content-type: application/json' -d '{"to":"+15550001111"}'
+curl -k -u user-xxxx:'password' https://192.168.1.50:8080/api/v1/calls
 ```
 
 ## Repository layout
@@ -115,19 +139,34 @@ curl -k -u user-xxxx:'password' https://192.168.1.50:8080/api/v1/messages
 
 ## Status / honesty notes
 
-- Tested core: Rust suite (3 JNI-table unit tests + 10 integration tests),
-  host-binary end-to-end over HTTPS (discovery, auth, inject/send/delivery,
-  SSE), the host-JVM JNI bridge test (all 14 JNI exports, real `nativeStart`
-  with TLS + loopback listener, inbound store, outbound status, credential
-  rotation, stop), and a Robolectric JVM launch test proving `MainActivity`
-  reaches onResume and shows its UI with no permissions, no native library
-  and no keystore, plus Robolectric tests for the SMS inbox backfill
-  (`SmsInboxImporterTest`). **On-device testing on your phone (real telephony,
-  dual-SIM and aggressive-OEM battery behaviour) is still required before
-  relying on it** — see the testing checklist in
-  [docs/BUILD.md](docs/BUILD.md).
+- Tested core: Rust suite (3 JNI-table unit tests + 15 integration tests,
+  including call placement/control/state machine, call-log dedup, persistence
+  and simulated inbound calls), host-binary end-to-end over HTTPS,
+  the host-JVM JNI bridge test (all 19 JNI exports, including call events,
+  command queue round-trips and call HTTP endpoints), 18 JVM/Robolectric
+  tests (launch with zero permissions, dialer/in-call screen, call settings,
+  call-state tracker, call correlation, SMS + call-log importers). **No
+  physical device or emulator is available in the build environment, so real
+  telephony, dual-SIM, OEM call/InCallService behaviour and default-dialer
+  switching have NOT been exercised on hardware yet** — run the on-device
+  checklist in [docs/BUILD.md](docs/BUILD.md) before relying on call features.
+- Call limitations: cellular call **audio is never relayed** (audio stays on
+  the phone); without the default-dialer role, answering/rejecting/ending is
+  best effort through `TelecomManager` (`ANSWER_PHONE_CALLS`; reject/end need
+  Android 9+), and hold/mute/route/DTMF return `409 default_dialer_required`.
+  Caller ID while ringing depends on what Android exposes to a non-default
+  dialer (`READ_CALL_LOG` / `READ_PHONE_STATE`); without it the call is still
+  recorded with an empty peer. Without the default-dialer role, a call that
+  ends while ringing is recorded as `missed` (the public telephony callback
+  cannot distinguish a decline from a caller hang-up); as default dialer
+  `rejected` and `missed` are reported separately. Outbound API calls refuse
+  emergency numbers and MMI/service codes; user dialing from the app's dial
+  pad is never filtered (default dialers must be able to call emergency
+  services).
 - Inbound SIM attribution is best-effort: Android does not reliably report
-  which subscription an incoming SMS used (see `SmsReceiver`).
+  which subscription an incoming SMS used (see `SmsReceiver`); live calls
+  capture the SIM from the call's `PhoneAccountHandle` when available and
+  call-log rows use the `subscription_id` column when the ROM exposes it.
 - iOS is planned later; clients today are Linux/macOS/Windows (any OS with
   HTTP(S) + our discovery works).
 

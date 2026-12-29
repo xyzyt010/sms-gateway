@@ -2,7 +2,7 @@
 //! per-interface listeners, optional rustls wrapping, SSE event stream.
 //! No async runtime, no framework magic — every route is visible below.
 
-use crate::gateway::Gateway;
+use crate::gateway::{CallActionError, Gateway};
 use crate::model::*;
 use std::collections::HashMap;
 use std::io::{Read, Write};
@@ -140,7 +140,7 @@ fn handle_conn(stream: TcpStream, peer_ip: String, gw: Gateway) {
     gw.inner.api_requests.fetch_add(1, Ordering::SeqCst);
 
     // SSE stream (long-lived; handled separately after auth).
-    if req.method == "GET" && req.path == "/api/v1/messages/stream" {
+    if req.method == "GET" && (req.path == "/api/v1/messages/stream" || req.path == "/api/v1/events/stream" || req.path == "/api/v1/calls/stream") {
         if !gw.check_rate(&peer_ip) {
             let _ = respond_json(&mut conn, 429, &serde_json::json!({"error": "rate_limited"}));
             return;
@@ -148,7 +148,7 @@ fn handle_conn(stream: TcpStream, peer_ip: String, gw: Gateway) {
         match gw.check_auth(req.header("authorization")) {
             Some(actor) => {
                 gw.record_auth_attempt(true, &peer_ip, &actor);
-                gw.store().event("api_request", "GET /api/v1/messages/stream (SSE connect)", &peer_ip, &actor);
+                gw.store().event("api_request", &format!("GET {} (SSE connect)", req.path), &peer_ip, &actor);
                 handle_sse(&mut conn, &gw, &peer_ip);
             }
             None => {
@@ -393,6 +393,7 @@ fn route_authed(gw: &Gateway, req: &Request, peer_ip: &str, _actor: &str) -> Opt
             "tls_fingerprint_sha256": st["tls_fingerprint_sha256"],
             "auth": st["auth"],
             "counts": st["counts"],
+            "telephony": st["telephony"],
             "last_received_sms_ms": st["last_received_sms_ms"],
             "last_api_request_ms": st["last_api_request_ms"],
             "last_auth_attempt_ms": st["last_auth_attempt_ms"],
@@ -402,6 +403,151 @@ fn route_authed(gw: &Gateway, req: &Request, peer_ip: &str, _actor: &str) -> Opt
             "log_tail": gw.store().logger.tail(50),
             "offline_mode": true,
         })));
+    }
+
+    // ---- calls collection
+    if m == "GET" && p == "/api/v1/calls" {
+        let limit = req.q_usize("limit", 50);
+        let offset = req.q_usize("offset", 0);
+        let peer = req.q("peer").or_else(|| req.q("number")).or_else(|| req.q("sender"));
+        let direction = req.q("direction").and_then(|d| match d {
+            "in" | "incoming" => Some(CallDirection::In),
+            "out" | "outgoing" => Some(CallDirection::Out),
+            _ => None,
+        });
+        let state = req.q("state").or_else(|| req.q("status")).and_then(CallState::parse);
+        let sim_slot = req.q("sim").or_else(|| req.q("simSlot")).and_then(|v| v.parse().ok());
+        let since = req.q("since").and_then(|v| v.parse().ok());
+        let before = req.q("before").and_then(|v| v.parse().ok());
+        let (calls, total) = gw.store().list_calls(limit, offset, peer, direction, state, sim_slot, since, before);
+        return Some((200, serde_json::json!({"calls": calls, "total": total, "limit": limit, "offset": offset})));
+    }
+
+    if m == "POST" && p == "/api/v1/calls" {
+        let v: serde_json::Value = match serde_json::from_slice(&req.body) {
+            Ok(v) => v,
+            Err(_) => return Some(err(400, "invalid_json")),
+        };
+        let to = v.get("to").or_else(|| v.get("destination")).or_else(|| v.get("number"))
+            .and_then(|x| x.as_str()).unwrap_or("");
+        let sim_slot = v.get("simSlot").or_else(|| v.get("sim_slot")).or_else(|| v.get("sim"))
+            .and_then(|x| x.as_i64());
+        match gw.queue_call(to, sim_slot) {
+            Ok(call) => {
+                gw.store().event(
+                    "call_requested",
+                    &format!("id={} to={} sim={:?}", call.id, call.peer, call.sim_slot),
+                    peer_ip,
+                    _actor,
+                );
+                return Some((202, serde_json::json!({
+                    "id": call.id,
+                    "status": call.state.as_str(),
+                    "to": call.peer,
+                    "direction": call.direction,
+                    "sim_slot": call.sim_slot,
+                    "subscription_id": call.subscription_id,
+                    "timestamp_ms": call.timestamp_ms,
+                })));
+            }
+            Err(e) => return Some(err(400, &e)),
+        }
+    }
+
+    // ---- call commands (queue inspection; Android polls via JNI)
+    if m == "GET" && p == "/api/v1/calls/commands" {
+        let limit = req.q_usize("limit", 50);
+        let offset = req.q_usize("offset", 0);
+        let (cmds, total) = gw.store().list_call_commands(limit, offset, req.q("callId").or_else(|| req.q("call_id")));
+        return Some((200, serde_json::json!({"commands": cmds, "total": total, "limit": limit, "offset": offset})));
+    }
+    if p.starts_with("/api/v1/calls/commands/") && m == "GET" {
+        let id = &p["/api/v1/calls/commands/".len()..];
+        return match gw.store().get_call_command(id) {
+            Some(cmd) => Some((200, serde_json::json!(cmd))),
+            None => Some(err(404, "command_not_found")),
+        };
+    }
+
+    // ---- dev simulation of an inbound call (ringing)
+    if m == "POST" && p == "/api/v1/dev/inject-call" {
+        if !gw.config().simulate {
+            return Some(err(404, "not_found"));
+        }
+        let v: serde_json::Value = match serde_json::from_slice(&req.body) {
+            Ok(v) => v,
+            Err(_) => return Some(err(400, "invalid_json")),
+        };
+        let from = v.get("from").or_else(|| v.get("peer")).or_else(|| v.get("number"))
+            .and_then(|x| x.as_str()).unwrap_or("+10000000000");
+        let sim_slot = v.get("simSlot").or_else(|| v.get("sim_slot")).or_else(|| v.get("sim"))
+            .and_then(|x| x.as_i64());
+        let call = gw.dev_inject_call(from, sim_slot);
+        return Some((201, serde_json::json!({"id": call.id, "status": call.state.as_str(), "from": call.peer})));
+    }
+
+    // ---- /calls/{id}...
+    if p.starts_with("/api/v1/calls/") {
+        let rest = &p["/api/v1/calls/".len()..];
+        let mut seg = rest.split('/');
+        let id = seg.next().unwrap_or("");
+        let action = seg.next().unwrap_or("");
+        if id.is_empty() || id == "commands" {
+            return Some(err(404, "not_found"));
+        }
+        if m == "GET" && action.is_empty() {
+            return match gw.store().get_call(id) {
+                Some(call) => Some((200, serde_json::json!(call))),
+                None => Some(err(404, "call_not_found")),
+            };
+        }
+        if m == "POST" && !action.is_empty() {
+            let mut arg = String::new();
+            match action {
+                "answer" | "reject" | "hangup" | "hold" | "unhold" | "mute" | "unmute" => {}
+                "route" => {
+                    let v: serde_json::Value = serde_json::from_slice(&req.body).unwrap_or(serde_json::json!({}));
+                    arg = v
+                        .get("route")
+                        .or_else(|| v.get("arg"))
+                        .and_then(|x| x.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    if !matches!(arg.as_str(), "earpiece" | "speaker" | "bluetooth" | "wired") {
+                        return Some(err(400, "invalid_route"));
+                    }
+                }
+                "dtmf" => {
+                    let v: serde_json::Value = serde_json::from_slice(&req.body).unwrap_or(serde_json::json!({}));
+                    arg = v
+                        .get("digits")
+                        .or_else(|| v.get("arg"))
+                        .and_then(|x| x.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    if arg.is_empty()
+                        || arg.len() > 32
+                        || !arg.chars().all(|c| c.is_ascii_digit() || c == '*' || c == '#')
+                    {
+                        return Some(err(400, "invalid_dtmf"));
+                    }
+                }
+                _ => return Some(err(404, "not_found")),
+            }
+            return match gw.call_action(id, action, &arg) {
+                Ok(cmd) => Some((202, serde_json::json!({
+                    "id": cmd.id,
+                    "call_id": cmd.call_id,
+                    "action": cmd.action,
+                    "state": cmd.state,
+                    "created_at_ms": cmd.created_at_ms,
+                }))),
+                Err(CallActionError::NotFound) => Some(err(404, "call_not_found")),
+                Err(CallActionError::Conflict(code)) => Some(err(409, code)),
+                Err(CallActionError::BadRequest(code)) => Some(err(400, code)),
+            };
+        }
+        return Some(err(404, "not_found"));
     }
 
     // ---- messages collection
@@ -567,6 +713,14 @@ fn handle_sse(conn: &mut Conn, gw: &Gateway, _peer_ip: &str) {
                 if let Some(id) = e.detail.split("id=").nth(1).map(|s| s.split_whitespace().next().unwrap_or("")) {
                     if let Some(msg) = gw.store().get_message(id) {
                         payload["message"] = serde_json::json!(msg);
+                    }
+                }
+            }
+            // Attach the full call for call_created / call_updated events.
+            if e.event_type == "call_created" || e.event_type == "call_updated" {
+                if let Some(id) = e.detail.split("id=").nth(1).map(|s| s.split_whitespace().next().unwrap_or("")) {
+                    if let Some(call) = gw.store().get_call(id) {
+                        payload["call"] = serde_json::json!(call);
                     }
                 }
             }

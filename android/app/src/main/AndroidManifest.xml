@@ -17,10 +17,18 @@
     <!-- Optional: backfill older inbox SMS that arrived while the gateway was
          off (import is skipped when not granted). -->
     <uses-permission android:name="android.permission.READ_SMS" />
-    <!-- SIM / subscription info for dual-SIM selection -->
+    <!-- SIM / subscription info for dual-SIM selection and call state -->
     <uses-permission android:name="android.permission.READ_PHONE_STATE" />
-    <!-- Notifications for the foreground-service status notification -->
+    <!-- Calls (optional; the gateway keeps working without them):
+         place calls via TelecomManager, answer/reject/end best effort,
+         caller ID while ringing + call history backfill via the call log. -->
+    <uses-permission android:name="android.permission.CALL_PHONE" />
+    <uses-permission android:name="android.permission.ANSWER_PHONE_CALLS" />
+    <uses-permission android:name="android.permission.READ_CALL_LOG" />
+    <!-- Notifications for the foreground-service status / call alerts -->
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <!-- Full-screen incoming-call screen when this app is the default dialer -->
+    <uses-permission android:name="android.permission.USE_FULL_SCREEN_INTENT" />
     <!-- Restart after reboot (only starts the service the user enabled) -->
     <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
     <!-- Keep CPU awake briefly while handling an SMS / sending -->
@@ -56,6 +64,56 @@
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
         </activity>
+
+        <!--
+          Dial pad + in-call screen. Handles ACTION_DIAL so the app can act
+          as a default dialer when the user selects it in system settings;
+          it also opens from the incoming/ongoing call notifications. Shows
+          its UI with zero permissions and never prompts on launch.
+        -->
+        <activity
+            android:name=".DialerActivity"
+            android:exported="true"
+            android:launchMode="singleTop"
+            android:theme="@style/AppTheme"
+            android:windowSoftInputMode="adjustResize">
+            <intent-filter>
+                <action android:name="android.intent.action.DIAL" />
+                <category android:name="android.intent.category.DEFAULT" />
+            </intent-filter>
+            <intent-filter>
+                <action android:name="android.intent.action.DIAL" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:scheme="tel" />
+            </intent-filter>
+        </activity>
+
+        <!--
+          Optional default-dialer InCallService. The system binds it only
+          when the user explicitly makes this app the default dialer; it is
+          never started or bound otherwise. The gateway works without it
+          (call events + best-effort controls via TelecomManager).
+        -->
+        <service
+            android:name=".CallService"
+            android:exported="true"
+            android:permission="android.permission.BIND_INCALL_SERVICE">
+            <meta-data
+                android:name="android.telecom.IN_CALL_SERVICE_UI"
+                android:value="true" />
+            <meta-data
+                android:name="android.telecom.IN_CALL_SERVICE_RINGING"
+                android:value="true" />
+            <intent-filter>
+                <action android:name="android.telecom.InCallService" />
+            </intent-filter>
+        </service>
+
+        <!-- Notification actions for incoming/ongoing calls (Answer /
+             Decline / End). Not exported; only our own PendingIntents hit it. -->
+        <receiver
+            android:name=".CallActionReceiver"
+            android:exported="false" />
 
         <!--
           Foreground service hosting the Rust gateway core.

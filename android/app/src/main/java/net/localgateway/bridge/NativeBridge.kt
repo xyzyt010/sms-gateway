@@ -162,6 +162,51 @@ object NativeBridge {
             fail("listMessages", t); "{\"messages\":[],\"total\":0}"
         } else "{\"messages\":[],\"total\":0}"
 
+    // ---- calls ----
+
+    /** Live call event / update or historical call-log row. Returns the Rust call id or null. */
+    fun onCallEvent(callJson: String): String? =
+        if (libraryLoaded) try {
+            nativeOnCallEvent(callJson)
+        } catch (t: Throwable) {
+            fail("onCallEvent", t); null
+        } else null
+
+    /** Pending call control commands (JSON array) for the call poller. */
+    fun takeCallCommands(): String =
+        if (libraryLoaded) try {
+            nativeTakeCallCommands() ?: "[]"
+        } catch (t: Throwable) {
+            fail("takeCallCommands", t); "[]"
+        } else "[]"
+
+    /** Report the result of executing a call control command. */
+    fun reportCallCommand(cmdId: String, ok: Boolean, detail: String) {
+        if (!libraryLoaded) return
+        try {
+            nativeReportCallCommand(cmdId, ok, detail)
+        } catch (t: Throwable) {
+            fail("reportCallCommand", t)
+        }
+    }
+
+    /** Push runtime phone capabilities (default dialer / permissions) to the core. */
+    fun setPhoneState(json: String) {
+        if (!libraryLoaded) return
+        try {
+            nativeSetPhoneState(json)
+        } catch (t: Throwable) {
+            fail("setPhoneState", t)
+        }
+    }
+
+    fun listCalls(limit: Int, offset: Int): String =
+        if (libraryLoaded) try {
+            nativeListCalls(limit, offset) ?: "{\"calls\":[],\"total\":0}"
+        } catch (t: Throwable) {
+            fail("listCalls", t); "{\"calls\":[],\"total\":0}"
+        } else "{\"calls\":[],\"total\":0}"
+
     // ---- raw JNI (implemented in Rust jni.rs) ----
 
     private external fun nativeVersion(): String?
@@ -178,4 +223,9 @@ object NativeBridge {
     private external fun nativeStatusJson(): String?
     private external fun nativeLogTail(limit: Int): String?
     private external fun nativeListMessages(limit: Int, offset: Int): String?
+    private external fun nativeOnCallEvent(json: String): String?
+    private external fun nativeTakeCallCommands(): String?
+    private external fun nativeReportCallCommand(cmdId: String, ok: Boolean, detail: String): Int
+    private external fun nativeSetPhoneState(json: String): Int
+    private external fun nativeListCalls(limit: Int, offset: Int): String?
 }

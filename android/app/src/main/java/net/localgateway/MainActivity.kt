@@ -3,6 +3,7 @@ package net.localgateway
 import android.Manifest
 import android.app.Activity
 import android.app.AlertDialog
+import android.app.role.RoleManager
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Intent
@@ -19,6 +20,7 @@ import android.os.Handler
 import android.os.Looper
 import android.os.PowerManager
 import android.provider.Settings
+import android.telecom.TelecomManager
 import android.text.InputType
 import android.util.TypedValue
 import android.view.Gravity
@@ -92,6 +94,10 @@ class MainActivity : Activity() {
     private lateinit var tlsSwitch: Switch
     private lateinit var logBodiesSwitch: Switch
     private lateinit var importHistorySwitch: Switch
+    private lateinit var importCallLogSwitch: Switch
+    private lateinit var defaultDialerStatusText: TextView
+    private lateinit var defaultDialerHintText: TextView
+    private lateinit var defaultDialerButton: Button
     private lateinit var darkThemeSwitch: Switch
     private lateinit var interfacesContainer: LinearLayout
     private lateinit var simsText: TextView
@@ -103,6 +109,7 @@ class MainActivity : Activity() {
 
     // Logs tab
     private lateinit var messagesText: TextView
+    private lateinit var callsText: TextView
     private lateinit var diagnosticsText: TextView
     private lateinit var logText: TextView
 
@@ -298,6 +305,7 @@ class MainActivity : Activity() {
                 guard("interfaces") { refreshInterfaces() }
             } else if (index == 2) {
                 guard("messages") { refreshMessages() }
+                guard("calls") { refreshCalls() }
                 guard("log") { refreshLog() }
             }
         }
@@ -476,6 +484,44 @@ class MainActivity : Activity() {
         }
         root.addView(msgSettingsCard, cardLayoutParams())
 
+        // ---- Calls ----
+        val callsCard = newCard()
+        addCardTitle(callsCard, "Calls")
+        importCallLogSwitch = addSwitchRow(
+            callsCard,
+            "Import call history",
+            "Backfill older calls from the phone call log (needs Call log permission)",
+            initial.importCallLog
+        ) { checked ->
+            credsStore.updateSettings { it.copy(importCallLog = checked) }
+            toast(if (checked) "Call history import on" else "Call history import off")
+        }
+        addDivider(callsCard)
+        val ddRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, dp(10), 0, dp(4))
+        }
+        ddRow.addView(label("Default dialer", 14f, false, palette.text),
+            LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+        defaultDialerStatusText = label("—", 13f, false, palette.muted)
+        ddRow.addView(defaultDialerStatusText)
+        callsCard.addView(ddRow)
+        defaultDialerHintText = label(
+            "Optional. Without it the API can still place calls, answer/reject/end them best effort and relay call events. " +
+                "As default dialer this app also provides the in-call screen and supports hold, mute, speaker/Bluetooth routing and DTMF. " +
+                "Cellular call audio stays on the phone — it is never streamed to API clients.",
+            12f, false, palette.muted
+        ).apply {
+            setLineSpacing(dp(2).toFloat(), 1f)
+            setPadding(0, dp(2), 0, dp(6))
+        }
+        callsCard.addView(defaultDialerHintText)
+        defaultDialerButton = outlineButton("Set as default dialer") { requestOrManageDefaultDialer() }
+        callsCard.addView(defaultDialerButton,
+            LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, dp(42)).apply { topMargin = dp(2) })
+        root.addView(callsCard, cardLayoutParams())
+
         // ---- Permissions ----
         val permCard = newCard()
         addCardTitle(permCard, "Permissions")
@@ -483,7 +529,10 @@ class MainActivity : Activity() {
             "receive" to "Receive SMS",
             "send" to "Send SMS",
             "read" to "Read SMS history",
-            "phone" to "Phone state (SIM info)",
+            "phone" to "Phone state (SIM info + call events)",
+            "call_phone" to "Place calls",
+            "answer_calls" to "Answer / end calls",
+            "call_log" to "Caller ID + call history",
             "notifications" to "Notifications",
         )
         val statusMap = mutableMapOf<String, TextView>()
@@ -502,7 +551,7 @@ class MainActivity : Activity() {
         }
         permStatusViews = statusMap
         permHintText = label(
-            "Android 13+: if SMS stays off or is greyed out, allow restricted settings in App info.",
+            "Android 13+: if SMS or call permissions stay off or are greyed out, allow restricted settings in App info.",
             12f, false, palette.muted
         ).apply {
             setPadding(0, dp(4), 0, dp(2))
@@ -598,11 +647,21 @@ class MainActivity : Activity() {
         msgCard.addView(
             outlineButton("Refresh") {
                 guard("messages") { refreshMessages() }
+                guard("calls") { refreshCalls() }
                 guard("log") { refreshLog() }
             },
             LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, dp(36)).apply { topMargin = dp(10) }
         )
         root.addView(msgCard, cardLayoutParams(0))
+
+        val callsCard = newCard()
+        addCardTitle(callsCard, "Calls")
+        callsText = label("—", 13f, false, palette.text).apply {
+            setPadding(0, dp(8), 0, 0)
+            setLineSpacing(dp(3).toFloat(), 1f)
+        }
+        callsCard.addView(callsText)
+        root.addView(callsCard, cardLayoutParams())
 
         val diagCard = newCard()
         addCardTitle(diagCard, "Diagnostics")
@@ -634,7 +693,9 @@ class MainActivity : Activity() {
         guard("interfaces") { refreshInterfaces() }
         guard("status") { refreshStatus() }
         guard("messages") { refreshMessages() }
+        guard("calls") { refreshCalls() }
         guard("permissions") { refreshPermissionsAndBattery() }
+        guard("telephony") { refreshCallState() }
     }
 
     /** Run one UI refresh step; an unexpected failure must never kill the app. */
@@ -653,7 +714,10 @@ class MainActivity : Activity() {
                 try {
                     if (uiReady) {
                         refreshStatus()
-                        if (currentTab == 2) refreshMessages()
+                        if (currentTab == 2) {
+                            refreshMessages()
+                            refreshCalls()
+                        }
                     }
                 } catch (t: Throwable) {
                     android.util.Log.e("MainActivity", "periodic refresh failed", t)
@@ -678,6 +742,7 @@ class MainActivity : Activity() {
             autoStartSwitch.isChecked = settings.gatewayEnabled
             logBodiesSwitch.isChecked = settings.logBodies
             importHistorySwitch.isChecked = settings.importHistory
+            importCallLogSwitch.isChecked = settings.importCallLog
             darkThemeSwitch.isChecked = isDarkTheme
             if (!portEdit.hasFocus()) portEdit.setText(settings.port.toString())
         } finally {
@@ -863,16 +928,28 @@ class MainActivity : Activity() {
                 val inbound = counts?.optInt("inbound", 0) ?: 0
                 val outbound = counts?.optInt("outbound", 0) ?: 0
                 val queued = counts?.optInt("queued", 0) ?: 0
-                statusDetail.text = "Uptime $up · $inbound in · $outbound out · $queued queued"
+                val callsLive = counts?.optInt("calls_live", 0) ?: 0
+                statusDetail.text = "Uptime $up · $inbound in · $outbound out · $queued queued" +
+                    if (callsLive > 0) " · $callsLive call(s) live" else ""
                 statusDetail.setTextColor(palette.muted)
             }
             val auth = st.optJSONObject("auth")
             val fp = st.optString("tls_fingerprint_sha256")
+            val tel = st.optJSONObject("telephony")
             diagnosticsText.text = buildString {
                 append("Listeners: ${listeners.size}\n")
                 append("API requests: ${st.optLong("api_requests_total", 0)}\n")
                 append("Auth: ${auth?.optLong("successes", 0) ?: 0} ok · " +
                     "${auth?.optLong("failures", 0) ?: 0} failed\n")
+                append("Calls: ${counts?.optInt("calls_inbound", 0) ?: 0} in · " +
+                    "${counts?.optInt("calls_outbound", 0) ?: 0} out · " +
+                    "${counts?.optInt("calls_live", 0) ?: 0} live\n")
+                if (tel != null) {
+                    append("Phone: " + (if (tel.optBoolean("default_dialer", false)) "default dialer" else "not default dialer") +
+                        " · place " + (if (tel.optBoolean("can_place_calls", false)) "yes" else "no") +
+                        " · answer " + (if (tel.optBoolean("can_answer_calls", false)) "yes" else "no") +
+                        " · call log " + (if (tel.optBoolean("can_read_call_log", false)) "yes" else "no") + "\n")
+                }
                 append("Last SMS: ${formatTs(st.optLong("last_received_sms_ms", 0))}\n")
                 append("Last API request: ${formatTs(st.optLong("last_api_request_ms", 0))}")
                 if (fp.isNotEmpty() && fp != "null") append("\nTLS SHA-256: $fp")
@@ -927,6 +1004,47 @@ class MainActivity : Activity() {
         }
     }
 
+    private fun refreshCalls() {
+        if (!::callsText.isInitialized) return
+        if (!NativeBridge.isRunning()) {
+            callsText.text = "Start the gateway to see calls."
+            return
+        }
+        try {
+            val v = JSONObject(NativeBridge.listCalls(15, 0))
+            val arr = v.optJSONArray("calls")
+            if (arr == null || arr.length() == 0) {
+                callsText.text = "No calls yet."
+                return
+            }
+            val sb = StringBuilder()
+            for (i in 0 until arr.length()) {
+                val c = arr.optJSONObject(i) ?: continue
+                val dir = if (c.optString("direction") == "in") "←" else "→"
+                val peer = c.optString("peer").ifEmpty { "(unknown)" }
+                val state = c.optString("state")
+                val dur = c.optLong("duration_sec", 0)
+                val durText = if (dur > 0) " · ${dur}s" else ""
+                val src = c.optString("source")
+                val srcText = if (src == "call_log") " · log" else ""
+                sb.append("$dir $peer · $state$durText$srcText · ${formatTsShort(c.optLong("timestamp_ms", 0))}\n")
+                val err = c.optString("error")
+                if (err.isNotEmpty()) sb.append("   $err\n")
+            }
+            callsText.text = sb.toString().trim()
+        } catch (t: Throwable) {
+            callsText.text = "Calls unavailable: ${t.javaClass.simpleName}: ${t.message}"
+        }
+    }
+
+    private fun refreshCallState() {
+        if (!::defaultDialerStatusText.isInitialized) return
+        val snap = if (NativeBridge.isRunning()) PhoneStateReporter.push(this) else PhoneStateReporter.snapshot(this)
+        defaultDialerStatusText.text = if (snap.defaultDialer) "Active" else "Off (optional)"
+        defaultDialerStatusText.setTextColor(if (snap.defaultDialer) palette.primary else palette.muted)
+        defaultDialerButton.text = if (snap.defaultDialer) "Default apps settings" else "Set as default dialer"
+    }
+
     private fun refreshLog() {
         if (!NativeBridge.isRunning()) {
             logText.text = "No log yet — the gateway is stopped."
@@ -957,6 +1075,9 @@ class MainActivity : Activity() {
         bindPerm("send", granted(Manifest.permission.SEND_SMS))
         bindPerm("read", granted(Manifest.permission.READ_SMS))
         bindPerm("phone", granted(Manifest.permission.READ_PHONE_STATE))
+        bindPerm("call_phone", granted(Manifest.permission.CALL_PHONE))
+        bindPerm("answer_calls", granted(Manifest.permission.ANSWER_PHONE_CALLS))
+        bindPerm("call_log", granted(Manifest.permission.READ_CALL_LOG))
         bindPerm("notifications", notificationsGranted)
         val smsMissing = !granted(Manifest.permission.RECEIVE_SMS) ||
             !granted(Manifest.permission.SEND_SMS)
@@ -1112,6 +1233,9 @@ class MainActivity : Activity() {
             Manifest.permission.SEND_SMS,
             Manifest.permission.READ_SMS,
             Manifest.permission.READ_PHONE_STATE,
+            Manifest.permission.CALL_PHONE,
+            Manifest.permission.ANSWER_PHONE_CALLS,
+            Manifest.permission.READ_CALL_LOG,
         )
         if (Build.VERSION.SDK_INT >= 33) all.add(Manifest.permission.POST_NOTIFICATIONS)
         for (p in all) {
@@ -1126,12 +1250,64 @@ class MainActivity : Activity() {
             guard("permissions") { refreshPermissionsAndBattery() }
             guard("interfaces") { refreshInterfaces() }
             guard("status") { refreshStatus() }
+            guard("telephony") { refreshCallState() }
             val denied = permissions.filterIndexed { i, _ ->
                 grantResults.getOrElse(i) { PackageManager.PERMISSION_DENIED } != PackageManager.PERMISSION_GRANTED
             }
             if (denied.isNotEmpty()) {
-                toast("Denied: ${denied.joinToString { it.substringAfterLast('.') }} — SMS features need these")
+                toast("Denied: ${denied.joinToString { it.substringAfterLast('.') }} — SMS/call features may be limited")
             }
+        }
+    }
+
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode == REQ_DEFAULT_DIALER && uiReady) {
+            guard("telephony") { refreshCallState() }
+            guard("status") { refreshStatus() }
+            toast(
+                if (PhoneStateReporter.isDefaultDialer(this)) "Default dialer enabled — in-call controls available"
+                else "Not default dialer — call events and basic call control still work"
+            )
+        }
+    }
+
+    /**
+     * Asks the system to make this app the default dialer (optional feature):
+     * API 29+ uses RoleManager; API 26-28 uses ACTION_CHANGE_DEFAULT_DIALER.
+     * When the role is already held the system default-apps screen is opened.
+     */
+    private fun requestOrManageDefaultDialer() {
+        try {
+            if (PhoneStateReporter.isDefaultDialer(this)) {
+                openDefaultAppsSettings()
+                return
+            }
+            if (Build.VERSION.SDK_INT >= 29) {
+                val rm = getSystemService(RoleManager::class.java)
+                if (rm != null && rm.isRoleAvailable(RoleManager.ROLE_DIALER)) {
+                    startActivityForResult(rm.createRequestRoleIntent(RoleManager.ROLE_DIALER), REQ_DEFAULT_DIALER)
+                    return
+                }
+                openDefaultAppsSettings()
+            } else {
+                @Suppress("DEPRECATION")
+                val intent = Intent(TelecomManager.ACTION_CHANGE_DEFAULT_DIALER).putExtra(
+                    TelecomManager.EXTRA_CHANGE_DEFAULT_DIALER_PACKAGE_NAME, packageName
+                )
+                startActivityForResult(intent, REQ_DEFAULT_DIALER)
+            }
+        } catch (e: Exception) {
+            toast("Could not open default dialer settings: ${e.message}")
+            openDefaultAppsSettings()
+        }
+    }
+
+    private fun openDefaultAppsSettings() {
+        try {
+            startActivity(Intent(Settings.ACTION_MANAGE_DEFAULT_APPS_SETTINGS))
+        } catch (_: Exception) {
+            tryStart(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:$packageName")))
         }
     }
 
@@ -1413,6 +1589,7 @@ class MainActivity : Activity() {
 
     companion object {
         private const val REQ_PERMISSIONS = 42
+        private const val REQ_DEFAULT_DIALER = 43
         private const val KEY_TAB = "tab"
 
         private val DARK = Palette(

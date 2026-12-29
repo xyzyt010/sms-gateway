@@ -3,9 +3,9 @@
 ## Principles
 
 1. **Local only.** There is no server-side component to compromise, no
-   account system, and no code path that sends SMS content or credentials
-   anywhere except (a) the SMS network via Android telephony and (b) your
-   own authenticated clients on interfaces you enabled.
+   account system, and no code path that sends SMS content, call data or
+   credentials anywhere except (a) the telephony network via Android and
+   (b) your own authenticated clients on interfaces you enabled.
 2. **Visible exposure.** Every listening socket is listed in the app and in
    `GET /api/v1/status`. Disabled interface = no listener, no discovery.
 3. **Authenticated by default.** Every endpoint except the minimal public
@@ -47,13 +47,18 @@ interfaces/networks you fully trust (loopback/adb forwarding is fine).
 
 - Every authentication failure, API request (method + path + peer IP + actor,
   **no body**), send request (destination, SIM slot, length — no body),
-  interface change, credential rotation, network/bind errors.
+  call request/control (call id, action — no audio, ever), call lifecycle
+  events (call id, direction, remote number, state), interface change,
+  credential rotation, network/bind errors.
 - Structured JSON log (`gateway.log`, in-memory tail in the app) plus the
   events store (`events.jsonl`). SMS bodies are **not** included unless you
   explicitly enable "Log SMS bodies" in the app (default off); even then,
   audit entries cap previews at 160 chars.
-- Messages themselves are stored (that is the point of the gateway) in the
-  app-private `messages.json`, capped at 10 000 entries (oldest dropped).
+- Messages and call records themselves are stored (that is the point of the
+  gateway) in the app-private `messages.json` (capped at 10 000 entries) and
+  `calls.json` (capped at 5 000 entries; oldest terminal calls dropped first),
+  with `call_commands.json` holding the last 500 control commands. All stay
+  in the app's private data directory (`allowBackup=false`).
 
 ## Exposure defaults
 
@@ -91,3 +96,29 @@ Never credentials, tokens, phone numbers, or SMS content.
   sender + body + timestamp. Disable *Settings → Messages → Import SMS
   history* to stop importing; without `READ_SMS` the gateway still receives
   and sends live SMS.
+- **Call features & permissions (all optional):**
+  - `CALL_PHONE` places calls via `TelecomManager.placeCall`; `ANSWER_PHONE_CALLS`
+    allows best-effort answer/reject/end without the default-dialer role;
+    `READ_PHONE_STATE` receives call-state callbacks; `READ_CALL_LOG` gives
+    caller ID while ringing and enables call history import (same local-only
+    pattern as SMS: newest 300 rows first, then incremental, deduplicated by
+    provider id and merged with live-captured calls, stored in `calls.json`;
+    disable *Settings → Calls → Import call history* to stop it). Without any
+    of these the SMS gateway keeps working; call requests fail with explicit
+    reasons.
+  - **Default-dialer role is user-initiated and optional.** Only when the user
+    taps *Settings → Calls → Set as default dialer* and confirms the system
+    prompt does Android bind the app's `InCallService` (`CallService`) and
+    route dial-pad intents to `DialerActivity`. The app never asks for the
+    role on launch, never starts `CallService` itself, and the gateway works
+    without the role. Removing the role unbinds the service.
+  - **No call audio is captured, recorded or streamed.** The app does not
+    request `CAPTURE_AUDIO_OUTPUT` (system/privileged only) or any audio
+    permission; cellular call audio stays on the phone's normal telephony
+    audio path. `mute`/`route` only call the Telecom `InCallService` APIs that
+    control the phone's own call audio path.
+  - **Abuse limits:** API-originated calls reject MMI/service codes (`*`, `#`),
+    validate the destination and SIM slot like SMS, and reject common
+    emergency numbers in the core plus `TelephonyManager.isEmergencyNumber`
+    on-device. User dialing from the app's dial pad is not filtered because a
+    default dialer must always be able to place emergency calls.

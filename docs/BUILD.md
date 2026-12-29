@@ -58,9 +58,10 @@ Notes:
 ## Tests
 
 ```bash
-cd backend && cargo test                 # 3 JNI-table unit tests + 9 integration tests (raw TCP HTTP)
-./scripts/test-jni.sh                    # runs all 14 real JNI exports on a host JVM
-cd android && ./gradlew testDebugUnitTest # Kotlin logic + Robolectric MainActivity launch test
+cd backend && cargo test                 # 3 JNI-table unit tests + 15 integration tests (raw TCP HTTP, incl. calls)
+./scripts/test-jni.sh                    # runs all 19 real JNI exports on a host JVM
+cd android && ./gradlew :app:testDebugUnitTest # Kotlin logic + Robolectric UI/importer tests (18 tests)
+cd android && ./gradlew :app:lintDebug   # Android lint (must report 0 errors)
 ```
 
 `scripts/test-jni.sh` loads the host build of the Rust library into a desktop
@@ -74,7 +75,16 @@ launch crash (hand-written JNIEnv table indices were off by one, so the first
 activity with no permissions, no native library and no AndroidKeyStore,
 asserts the UI is shown and that first launch does **not** auto-prompt for
 permissions, and checks the `CoreConfig` JSON keys match Rust's snake_case
-serde fields.
+serde fields. `CallUiTest` does the same for `DialerActivity` (dial pad,
+incoming-call and active-call screens) and the new Calls settings/log
+sections; `CallLogicTest` covers destination/emergency rules, call
+correlation and the telephony state tracker; `CallLogImporterTest` and
+`SmsInboxImporterTest` cover history backfill against fake content providers.
+
+The host-JVM JNI test also drives the call lifecycle end to end: call events,
+phone-state push, call-log dedup, `POST /api/v1/calls` (including emergency
+and MMI rejection), the `place`/`hangup`/`reject` command queue with
+at-most-once delivery, non-default-dialer `409` gating and state transitions.
 
 ## Release signing
 
@@ -135,3 +145,30 @@ cp android/keystore.properties.example android/keystore.properties
 8. Client disconnect/reconnect mid-SSE-stream.
 9. Realme/OPPO/Xiaomi/Samsung: follow the in-app battery guidance and
    retest screen-off delivery over 30+ minutes.
+10. **Calls without default-dialer role** (fresh install, only SMS + Phone +
+    call permissions granted, *Default dialer* off): place a call via
+    `POST /api/v1/calls` → state goes `queued → dialing → active → ended`
+    (or `failed` with a reason if permission is missing); caller sees
+    `409 default_dialer_required` for `hold`/`mute`/`route`/`dtmf`; receive a
+    call → `GET /api/v1/calls` shows `ringing` with the caller number when
+    Android exposes it, then `ended`/`missed`; `answer`/`reject`/`hangup`
+    work best effort with `ANSWER_PHONE_CALLS` (reject/end need Android 9+).
+    Emergency numbers (`911`, `112`) and `*#06#` are refused by the API.
+11. **Call history backfill:** with `READ_CALL_LOG` granted, make an incoming,
+    missed and outgoing call while the gateway is off, start it, and confirm
+    `GET /api/v1/calls` returns them with original timestamps, newest-first;
+    toggle *Settings → Calls → Import call history* off to confirm no further
+    rows are imported.
+12. **Optional default-dialer mode:** *Settings → Calls → Set as default
+    dialer* → system prompt → the app's status shows `Active`. Incoming calls
+    must show the full-screen in-call screen (Answer / Decline) and ring;
+    ongoing calls must show the notification and the in-call screen with
+    Mute, Hold, Speaker and Keypad (DTMF); API `hold`/`unhold`/`mute`/
+    `unmute`/`route`/`dtmf` must return `202` and take effect. `ACTION_DIAL`
+    / a `tel:` link opens the app's dial pad and can place calls (including
+    an emergency test call if local rules allow). Remove the role in system
+    settings → the app must return to the non-default path (events + basic
+    control) without crashing.
+13. **Honesty check:** verify no call audio is ever sent to API clients —
+    only call records/events and control commands exist; the app holds no
+    audio-related permissions.

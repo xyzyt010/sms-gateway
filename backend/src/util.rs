@@ -93,6 +93,56 @@ pub fn validate_phone_number(to: &str) -> bool {
     digits >= 3 || t.contains('*') || t.contains('#')
 }
 
+/// Validates an API call destination: like an SMS destination (optional
+/// leading '+', digits, spaces, '-', '.', parentheses; 3..=32 chars, at least
+/// 3 digits) but MMI / service codes ('*', '#') are rejected. The API is not
+/// a dialer and must never trigger carrier service codes; emergency numbers
+/// are additionally rejected on-device (Android knows the local list).
+pub fn validate_call_destination(to: &str) -> bool {
+    let t = to.trim();
+    if t.len() < 3 || t.len() > 32 {
+        return false;
+    }
+    if t.contains('*') || t.contains('#') {
+        return false;
+    }
+    let mut digits = 0usize;
+    for (i, c) in t.chars().enumerate() {
+        match c {
+            '0'..='9' => digits += 1,
+            '+' => {
+                if i != 0 {
+                    return false;
+                }
+            }
+            ' ' | '-' | '.' | '(' | ')' => {}
+            _ => return false,
+        }
+    }
+    digits >= 3
+}
+
+/// Conservative emergency-number check for API-originated calls. Android owns
+/// the authoritative per-country list (`TelephonyManager.isEmergencyNumber` /
+/// `isPotentialEmergencyNumber`); the Android frontend re-checks before it
+/// dispatches a call. This catches the most common emergency numbers so the
+/// HTTP API refuses them early. Numbers in international `+` format are never
+/// treated as emergencies.
+pub fn is_probable_emergency_number(to: &str) -> bool {
+    let t = to.trim();
+    if t.starts_with('+') {
+        return false;
+    }
+    let digits: String = t.chars().filter(|c| c.is_ascii_digit()).collect();
+    if t.chars().any(|c| !matches!(c, '0'..='9' | ' ' | '-' | '.' | '(' | ')')) {
+        return false;
+    }
+    matches!(
+        digits.as_str(),
+        "112" | "911" | "999" | "000" | "08" | "110" | "119" | "120" | "122" | "100" | "101" | "102" | "108" | "118" | "113" | "115"
+    )
+}
+
 pub fn parse_query(qs: &str) -> std::collections::HashMap<String, String> {
     let mut m = std::collections::HashMap::new();
     for pair in qs.split('&') {

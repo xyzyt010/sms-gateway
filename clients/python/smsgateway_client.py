@@ -132,6 +132,64 @@ class SmsGatewayClient:
         }.items() if v is not None}
         return self._request("GET", "/api/v1/events", params=params)
 
+    # ---- calls (optional feature; see docs/API.md for Android limits) ----
+
+    def list_calls(self, limit=None, offset=None, peer=None, direction=None,
+                   state=None, sim=None, since=None, before=None):
+        params = {k: v for k, v in {
+            "limit": limit, "offset": offset, "peer": peer, "direction": direction,
+            "state": state, "sim": sim, "since": since, "before": before,
+        }.items() if v is not None}
+        return self._request("GET", "/api/v1/calls", params=params)
+
+    def get_call(self, call_id):
+        return self._request("GET", f"/api/v1/calls/{call_id}")
+
+    def place_call(self, to, sim_slot=None):
+        """Queue an outbound call. Emergency numbers and MMI codes are refused."""
+        payload = {"to": to}
+        if sim_slot is not None:
+            payload["simSlot"] = sim_slot
+        return self._request("POST", "/api/v1/calls", body=payload)
+
+    def _call_action(self, call_id, action, payload=None):
+        return self._request("POST", f"/api/v1/calls/{call_id}/{action}", body=payload or {})
+
+    def answer_call(self, call_id):
+        return self._call_action(call_id, "answer")
+
+    def reject_call(self, call_id):
+        return self._call_action(call_id, "reject")
+
+    def hangup_call(self, call_id):
+        return self._call_action(call_id, "hangup")
+
+    def hold_call(self, call_id):
+        """Default-dialer role only (otherwise 409 default_dialer_required)."""
+        return self._call_action(call_id, "hold")
+
+    def unhold_call(self, call_id):
+        return self._call_action(call_id, "unhold")
+
+    def mute_call(self, call_id):
+        return self._call_action(call_id, "mute")
+
+    def unmute_call(self, call_id):
+        return self._call_action(call_id, "unmute")
+
+    def route_call(self, call_id, route):
+        """route: earpiece | speaker | bluetooth | wired"""
+        return self._call_action(call_id, "route", {"route": route})
+
+    def dtmf_call(self, call_id, digits):
+        return self._call_action(call_id, "dtmf", {"digits": digits})
+
+    def call_commands(self, limit=None, offset=None, call_id=None):
+        params = {k: v for k, v in {
+            "limit": limit, "offset": offset, "callId": call_id,
+        }.items() if v is not None}
+        return self._request("GET", "/api/v1/calls/commands", params=params)
+
     def stream_events(self, on_event, max_seconds=None):
         """Subscribe to the SSE stream; calls on_event(parsed_json) per event."""
         url = self.base_url + "/api/v1/messages/stream"
@@ -216,6 +274,20 @@ def _cli(argv):
     s.add_argument("to")
     s.add_argument("body")
     s.add_argument("--sim", type=int)
+    c = sub.add_parser("calls")
+    c.add_argument("--limit", type=int, default=20)
+    c.add_argument("--direction", choices=["in", "out"])
+    c.add_argument("--state")
+    c.add_argument("--peer")
+    pc = sub.add_parser("call")
+    pc.add_argument("to")
+    pc.add_argument("--sim", type=int)
+    ca = sub.add_parser("call-action")
+    ca.add_argument("call_id")
+    ca.add_argument("action", choices=["answer", "reject", "hangup", "hold", "unhold", "mute", "unmute", "route", "dtmf"])
+    ca.add_argument("--route", choices=["earpiece", "speaker", "bluetooth", "wired"])
+    ca.add_argument("--digits")
+    sub.add_parser("call-commands")
     sub.add_parser("stream")
     d = sub.add_parser("discover")
     d.add_argument("host", nargs="?", help="Unicast target IP (default: LAN broadcast)")
@@ -245,6 +317,20 @@ def _cli(argv):
         print(json.dumps(gw.list_messages(limit=a.limit, sender=a.sender, direction=a.direction), indent=2))
     elif a.cmd == "send":
         print(json.dumps(gw.send(a.to, a.body, sim_slot=a.sim), indent=2))
+    elif a.cmd == "calls":
+        print(json.dumps(gw.list_calls(limit=a.limit, direction=a.direction, state=a.state, peer=a.peer), indent=2))
+    elif a.cmd == "call":
+        print(json.dumps(gw.place_call(a.to, sim_slot=a.sim), indent=2))
+    elif a.cmd == "call-action":
+        if a.action == "route":
+            res = gw.route_call(a.call_id, a.route or "speaker")
+        elif a.action == "dtmf":
+            res = gw.dtmf_call(a.call_id, a.digits or "")
+        else:
+            res = gw._call_action(a.call_id, a.action)
+        print(json.dumps(res, indent=2))
+    elif a.cmd == "call-commands":
+        print(json.dumps(gw.call_commands(), indent=2))
     elif a.cmd == "stream":
         gw.stream_events(lambda ev: print(json.dumps(ev), flush=True))
     return 0

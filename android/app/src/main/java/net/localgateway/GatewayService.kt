@@ -57,6 +57,10 @@ class GatewayService : Service() {
     private var multicastLock: WifiManager.MulticastLock? = null
     private var wakeLock: PowerManager.WakeLock? = null
 
+    /** Non-default-dialer live call monitor and the Rust id of its current call. */
+    private var callMonitor: CallMonitor? = null
+    private var monitorRustCallId: String? = null
+
     /** msgId -> part/result tracking for sent & delivered callbacks. */
     private data class PendingSend(
         val expectedParts: Int,
@@ -148,6 +152,10 @@ class GatewayService : Service() {
         }
         nativeStarted = true
         NativeBridge.setSims(simArr.toString())
+        // Tell the core which call capabilities are available right now
+        // (default-dialer role + call permissions). Updated again by the poller.
+        PhoneStateReporter.push(this)
+        startCallMonitor()
         Log.i(TAG, "Rust gateway started (${ifaces.size} interfaces, ${sims.size} SIMs)")
 
         registerSentDeliveredReceiver()
@@ -161,6 +169,13 @@ class GatewayService : Service() {
         pollerRunning = false
         pollerThread?.interrupt()
         pollerThread = null
+        try {
+            callMonitor?.stop()
+        } catch (_: Exception) {
+        }
+        callMonitor = null
+        monitorRustCallId = null
+        CallCorrelation.clear()
         try { networkCallback?.let { (getSystemService(CONNECTIVITY_SERVICE) as ConnectivityManager).unregisterNetworkCallback(it) } } catch (_: Exception) {}
         networkCallback = null
         try { sentDeliveredReceiver?.let { unregisterReceiver(it) } } catch (_: Exception) {}
@@ -190,11 +205,21 @@ class GatewayService : Service() {
             while (pollerRunning) {
                 try {
                     drainPendingInbound()
-                    // Backfill SMS from the phone inbox that arrived while the
+                    // Backfill SMS / call history that arrived while the
                     // gateway was off. Runs at start and every ~15 s so a
-                    // READ_SMS permission granted later also takes effect.
-                    if (tick % 30 == 0) syncInboxHistory()
+                    // permission granted later also takes effect.
+                    if (tick % 30 == 0) {
+                        syncInboxHistory()
+                        syncCallLogHistory()
+                    }
+                    // Refresh call capabilities (default-dialer role or call
+                    // permissions may change while the service is running).
+                    if (tick % 10 == 0) {
+                        PhoneStateReporter.push(this)
+                        callMonitor?.ensureStarted()
+                    }
                     pollOutboundOnce()
+                    pollCallCommandsOnce()
                 } catch (e: Exception) {
                     Log.w(TAG, "poller error: ${e.message}")
                 }
@@ -233,6 +258,107 @@ class GatewayService : Service() {
             Log.i(TAG, "inbox history sync processed ${rows.size} message(s)")
         } catch (e: Exception) {
             Log.w(TAG, "inbox history sync failed: ${e.message}")
+        }
+    }
+
+    private fun syncCallLogHistory() {
+        try {
+            val settings = credsStore.loadSettings()
+            if (!settings.importCallLog) return
+            val rows = CallLogImporter.readNew(this)
+            if (rows.isEmpty()) return
+            acquireWakeLockBriefly()
+            for (row in rows) {
+                val id = NativeBridge.onCallEvent(row)
+                if (id == null) Log.w(TAG, "call log row not accepted: $row")
+            }
+            Log.i(TAG, "call log history sync processed ${rows.size} row(s)")
+        } catch (e: Exception) {
+            Log.w(TAG, "call log history sync failed: ${e.message}")
+        }
+    }
+
+    private fun pollCallCommandsOnce() {
+        val raw = NativeBridge.takeCallCommands()
+        if (raw.isBlank() || raw == "[]") return
+        acquireWakeLockBriefly()
+        val n = CallCommandExecutor.executeAll(this, raw)
+        if (n > 0) Log.i(TAG, "executed $n call command(s)")
+    }
+
+    private fun startCallMonitor() {
+        if (callMonitor != null) return
+        val m = CallMonitor(this) { ev -> handleMonitorEvent(ev) }
+        callMonitor = m
+        m.start()
+    }
+
+    /**
+     * Translates non-default-dialer telephony transitions into Rust call
+     * events. The Rust core merges events without an id into the matching live
+     * call, and returns the canonical call id which is reused for updates.
+     */
+    private fun handleMonitorEvent(ev: CallStateTracker.Event) {
+        if (!nativeStarted) return
+        try {
+            val json = JSONObject()
+            when (ev.kind) {
+                CallStateTracker.Kind.RINGING -> {
+                    json.put("direction", "in")
+                    ev.peer?.let { json.put("peer", it) }
+                    json.put("state", "ringing")
+                    json.put("timestampMs", ev.timestampMs)
+                    val id = NativeBridge.onCallEvent(json.toString())
+                    monitorRustCallId = id
+                }
+                CallStateTracker.Kind.RINGING_PEER -> {
+                    val cur = monitorRustCallId
+                    if (cur != null) json.put("id", cur) else {
+                        json.put("direction", "in")
+                        json.put("timestampMs", ev.timestampMs)
+                    }
+                    ev.peer?.let { json.put("peer", it) }
+                    json.put("state", "ringing")
+                    val id = NativeBridge.onCallEvent(json.toString())
+                    if (id != null) monitorRustCallId = id
+                }
+                CallStateTracker.Kind.ANSWERED -> {
+                    if (ev.direction == "in") {
+                        monitorRustCallId?.let { json.put("id", it) }
+                        json.put("direction", "in")
+                        ev.peer?.let { json.put("peer", it) }
+                        json.put("state", "active")
+                    } else {
+                        val pending = CallCorrelation.takeForOutgoing(null, null)
+                        if (pending?.rustCallId != null) json.put("id", pending.rustCallId) else json.put("direction", "out")
+                        if (pending != null) {
+                            if (pending.peer.isNotBlank()) json.put("peer", pending.peer)
+                            pending.subscriptionId?.let { json.put("subscriptionId", it) }
+                            pending.simSlot?.let { json.put("simSlot", it) }
+                        }
+                        json.put("state", "active")
+                        json.put("timestampMs", pending?.createdAtMs ?: ev.timestampMs)
+                    }
+                    val id = NativeBridge.onCallEvent(json.toString())
+                    if (id != null) monitorRustCallId = id
+                }
+                CallStateTracker.Kind.ENDED -> {
+                    val cur = monitorRustCallId
+                    if (cur != null) {
+                        json.put("id", cur)
+                    } else {
+                        json.put("direction", ev.direction ?: "in")
+                        ev.peer?.let { json.put("peer", it) }
+                        if (ev.timestampMs > 0) json.put("timestampMs", ev.timestampMs)
+                    }
+                    json.put("state", "ended")
+                    ev.durationSec?.let { json.put("durationSec", it) }
+                    NativeBridge.onCallEvent(json.toString())
+                    monitorRustCallId = null
+                }
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "monitor event failed: ${e.message}")
         }
     }
 
@@ -392,6 +518,7 @@ class GatewayService : Service() {
         NativeBridge.setInterfaces(NetworkInfoProvider.toJsonArray(ifaces))
         val sims = SimInfoProvider.collect(this)
         NativeBridge.setSims(SimInfoProvider.toJsonArray(sims))
+        PhoneStateReporter.push(this)
         refreshMulticastLock(ifaces.any { it.discoveryEnabled })
         mainHandler.post { startForegroundWithNotification(ifacesText(ifaces)) }
         Log.i(TAG, "network/SIM refresh pushed to Rust core")

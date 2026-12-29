@@ -64,6 +64,8 @@ class CredentialStore(context: Context) {
         val rateLimitPerMin: Int = 300,
         /** Backfill older inbox SMS received while the gateway was not running. */
         val importHistory: Boolean = true,
+        /** Backfill older call-log rows (requires READ_CALL_LOG). */
+        val importCallLog: Boolean = true,
     )
 
     fun loadCredentials(): Credentials = synchronized(credentialLock) {
@@ -150,6 +152,7 @@ class CredentialStore(context: Context) {
             logBodies = bool("log_bodies", false),
             rateLimitPerMin = int("rate_limit_per_min", 300),
             importHistory = bool("import_history", true),
+            importCallLog = bool("import_call_log", true),
         )
     }
 
@@ -165,6 +168,7 @@ class CredentialStore(context: Context) {
                 .putBoolean("log_bodies", settings.logBodies)
                 .putInt("rate_limit_per_min", settings.rateLimitPerMin)
                 .putBoolean("import_history", settings.importHistory)
+                .putBoolean("import_call_log", settings.importCallLog)
                 .apply()
         } catch (t: Throwable) {
             Log.w(TAG, "could not save settings", t)

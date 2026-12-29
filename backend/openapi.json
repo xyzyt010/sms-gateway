@@ -3,7 +3,7 @@
   "info": {
     "title": "SMS Gateway (fully local)",
     "version": "1.0.0",
-    "description": "Local-only SMS gateway running on the Android device itself. No cloud, relay, account or internet connection is involved. All endpoints except GET /api/v1/health require HTTP Basic auth (username/password shown in the app) or a Bearer token. Base URLs are shown per enabled network interface in the app (e.g. https://192.168.1.50:8080). TLS uses a locally generated self-signed certificate; pin or accept its SHA-256 fingerprint (GET /api/v1/status)."
+    "description": "Local-only SMS + call gateway running on the Android device itself. No cloud, relay, account or internet connection is involved. All endpoints except GET /api/v1/health require HTTP Basic auth (username/password shown in the app) or a Bearer token. Base URLs are shown per enabled network interface in the app (e.g. https://192.168.1.50:8080). TLS uses a locally generated self-signed certificate; pin or accept its SHA-256 fingerprint (GET /api/v1/status). Call control is honest about Android limits: real-time cellular call audio cannot be relayed without a privileged system app. Placing/answering/rejecting/hanging up works with telephony permissions; hold/mute/route/DTMF and the in-call UI require the app to be the user-selected default dialer. Emergency numbers and MMI/service codes are refused."
   },
   "servers": [
     {"url": "https://192.168.1.50:8080", "description": "Example Wi-Fi LAN address — use the address shown in the app for each enabled interface"},
@@ -67,27 +67,33 @@
     "/api/v1/messages/{id}": {
       "get": {
         "summary": "Get one message",
-        "parameters": [{"name": "id", "in": "path", "required": true, "schema": {"type": "string"}}],
+        "parameters": [
+          {"name": "id", "in": "path", "required": true, "schema": {"type": "string"}}
+        ],
         "responses": {"200": {"description": "OK", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Message"}}}}, "404": {"description": "Not found"}, "401": {"$ref": "#/components/responses/Unauthorized"}}
       }
     },
     "/api/v1/messages/{id}/status": {
       "get": {
         "summary": "Delivery status of one message",
-        "parameters": [{"name": "id", "in": "path", "required": true, "schema": {"type": "string"}}],
+        "parameters": [
+          {"name": "id", "in": "path", "required": true, "schema": {"type": "string"}}
+        ],
         "responses": {"200": {"description": "OK"}, "404": {"description": "Not found"}, "401": {"$ref": "#/components/responses/Unauthorized"}}
       }
     },
     "/api/v1/messages/{id}/read": {
       "post": {
         "summary": "Mark an inbound message as read",
-        "parameters": [{"name": "id", "in": "path", "required": true, "schema": {"type": "string"}}],
+        "parameters": [
+          {"name": "id", "in": "path", "required": true, "schema": {"type": "string"}}
+        ],
         "responses": {"200": {"description": "OK"}, "401": {"$ref": "#/components/responses/Unauthorized"}}
       }
     },
     "/api/v1/messages/stream": {
       "get": {
-        "summary": "Server-Sent Events stream of message/event changes (requires auth)",
+        "summary": "Server-Sent Events stream of message + call events (requires auth)",
         "responses": {"200": {"description": "SSE stream: data: {\"type\":\"event\",\"event\":{...},\"message\":{...}}", "content": {"text/event-stream": {}}}, "401": {"$ref": "#/components/responses/Unauthorized"}}
       }
     },
@@ -95,12 +101,161 @@
       "post": {
         "summary": "Queue an SMS for sending via the device SIM",
         "requestBody": {"required": true, "content": {"application/json": {"schema": {"$ref": "#/components/schemas/SendRequest"}}}},
-        "responses": {
-          "202": {"description": "Queued", "content": {"application/json": {"schema": {"type": "object", "properties": {"id": {"type": "string"}, "status": {"type": "string"}, "to": {"type": "string"}, "sim_slot": {"type": "integer", "nullable": true}, "segments": {"type": "integer"}}}}}},
-          "400": {"description": "Invalid destination/body/sim"},
-          "401": {"$ref": "#/components/responses/Unauthorized"},
-          "429": {"description": "Rate limited"}
-        }
+        "responses": {"202": {"description": "Queued", "content": {"application/json": {"schema": {"type": "object", "properties": {"id": {"type": "string"}, "status": {"type": "string"}, "to": {"type": "string"}, "sim_slot": {"type": "integer", "nullable": true}, "segments": {"type": "integer"}}}}}}, "400": {"description": "Invalid destination/body/sim"}, "401": {"$ref": "#/components/responses/Unauthorized"}, "429": {"description": "Rate limited"}}
+      }
+    },
+    "/api/v1/calls": {
+      "get": {
+        "summary": "List calls (newest first) with pagination and filters",
+        "parameters": [
+          {"name": "limit", "in": "query", "schema": {"type": "integer", "default": 50}},
+          {"name": "offset", "in": "query", "schema": {"type": "integer", "default": 0}},
+          {"name": "peer", "in": "query", "schema": {"type": "string"}, "description": "Substring match on remote number"},
+          {"name": "direction", "in": "query", "schema": {"type": "string", "enum": ["in", "out"]}},
+          {"name": "state", "in": "query", "schema": {"type": "string", "enum": ["queued", "dialing", "ringing", "active", "held", "ended", "missed", "rejected", "failed"]}},
+          {"name": "sim", "in": "query", "schema": {"type": "integer"}, "description": "SIM slot index"},
+          {"name": "since", "in": "query", "schema": {"type": "integer"}, "description": "Epoch milliseconds lower bound (inclusive)"},
+          {"name": "before", "in": "query", "schema": {"type": "integer"}, "description": "Epoch milliseconds upper bound (exclusive)"}
+        ],
+        "responses": {"200": {"description": "OK", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/CallList"}}}}, "401": {"$ref": "#/components/responses/Unauthorized"}, "429": {"description": "Rate limited"}}
+      },
+      "post": {
+        "summary": "Place an outbound call via the device SIM",
+        "description": "Queues a `place` command for the Android app. Returns 202 immediately; poll GET /api/v1/calls/{id} or the SSE stream for state changes. Emergency numbers, MMI/service codes and unknown SIM slots are rejected.",
+        "requestBody": {"required": true, "content": {"application/json": {"schema": {"$ref": "#/components/schemas/PlaceCallRequest"}}}},
+        "responses": {"202": {"description": "Queued for dialing", "content": {"application/json": {"schema": {"type": "object", "properties": {"id": {"type": "string"}, "status": {"type": "string"}, "to": {"type": "string"}, "direction": {"type": "string"}, "sim_slot": {"type": "integer", "nullable": true}, "subscription_id": {"type": "integer", "nullable": true}, "timestamp_ms": {"type": "integer"}}}}}}, "400": {"description": "invalid_json | invalid_destination | emergency_number_forbidden | unknown sim slot"}, "401": {"$ref": "#/components/responses/Unauthorized"}, "429": {"description": "Rate limited"}}
+      }
+    },
+    "/api/v1/calls/stream": {
+      "get": {
+        "summary": "Server-Sent Events stream of gateway events including call lifecycle changes (requires auth)",
+        "description": "Same event stream as /api/v1/messages/stream. `call_created` / `call_updated` frames include the full `call` object.",
+        "responses": {"200": {"description": "SSE stream: data: {\"type\":\"event\",\"event\":{...},\"call\":{...}}", "content": {"text/event-stream": {}}}, "401": {"$ref": "#/components/responses/Unauthorized"}}
+      }
+    },
+    "/api/v1/calls/commands": {
+      "get": {
+        "summary": "List call control commands (newest first; inspect what the Android poller executed)",
+        "parameters": [
+          {"name": "limit", "in": "query", "schema": {"type": "integer", "default": 50}},
+          {"name": "offset", "in": "query", "schema": {"type": "integer", "default": 0}},
+          {"name": "callId", "in": "query", "schema": {"type": "string"}}
+        ],
+        "responses": {"200": {"description": "OK", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/CallCommandList"}}}}, "401": {"$ref": "#/components/responses/Unauthorized"}}
+      }
+    },
+    "/api/v1/calls/commands/{cmdId}": {
+      "get": {
+        "summary": "Get one call control command and its execution result",
+        "parameters": [
+          {"name": "cmdId", "in": "path", "required": true, "schema": {"type": "string"}}
+        ],
+        "responses": {"200": {"description": "OK", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/CallCommand"}}}}, "401": {"$ref": "#/components/responses/Unauthorized"}, "404": {"description": "command_not_found"}}
+      }
+    },
+    "/api/v1/calls/{id}": {
+      "get": {
+        "summary": "Get one call record",
+        "parameters": [
+          {"name": "id", "in": "path", "required": true, "schema": {"type": "string"}}
+        ],
+        "responses": {"200": {"description": "OK", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Call"}}}}, "401": {"$ref": "#/components/responses/Unauthorized"}, "404": {"description": "call_not_found"}}
+      }
+    },
+    "/api/v1/calls/{id}/answer": {
+      "post": {
+        "summary": "Answer a ringing inbound call (best effort; requires ANSWER_PHONE_CALLS or default dialer)",
+        "parameters": [
+          {"name": "id", "in": "path", "required": true, "schema": {"type": "string"}}
+        ],
+        "responses": {"202": {"description": "Command queued", "content": {"application/json": {"schema": {"type": "object", "properties": {"id": {"type": "string"}, "call_id": {"type": "string"}, "action": {"type": "string"}, "state": {"type": "string"}, "created_at_ms": {"type": "integer"}}}}}}, "401": {"$ref": "#/components/responses/Unauthorized"}, "404": {"description": "call_not_found"}, "409": {"description": "call_not_ringing | call_not_live | call_not_active | call_not_held | default_dialer_required"}}
+      }
+    },
+    "/api/v1/calls/{id}/reject": {
+      "post": {
+        "summary": "Reject a ringing inbound call (best effort; requires ANSWER_PHONE_CALLS or default dialer)",
+        "parameters": [
+          {"name": "id", "in": "path", "required": true, "schema": {"type": "string"}}
+        ],
+        "responses": {"202": {"description": "Command queued", "content": {"application/json": {"schema": {"type": "object", "properties": {"id": {"type": "string"}, "call_id": {"type": "string"}, "action": {"type": "string"}, "state": {"type": "string"}, "created_at_ms": {"type": "integer"}}}}}}, "401": {"$ref": "#/components/responses/Unauthorized"}, "404": {"description": "call_not_found"}, "409": {"description": "call_not_ringing | call_not_live | call_not_active | call_not_held | default_dialer_required"}}
+      }
+    },
+    "/api/v1/calls/{id}/hangup": {
+      "post": {
+        "summary": "End a live call (or cancel a queued outbound call before it is placed)",
+        "parameters": [
+          {"name": "id", "in": "path", "required": true, "schema": {"type": "string"}}
+        ],
+        "responses": {"202": {"description": "Command queued", "content": {"application/json": {"schema": {"type": "object", "properties": {"id": {"type": "string"}, "call_id": {"type": "string"}, "action": {"type": "string"}, "state": {"type": "string"}, "created_at_ms": {"type": "integer"}}}}}}, "401": {"$ref": "#/components/responses/Unauthorized"}, "404": {"description": "call_not_found"}, "409": {"description": "call_not_ringing | call_not_live | call_not_active | call_not_held | default_dialer_required"}}
+      }
+    },
+    "/api/v1/calls/{id}/hold": {
+      "post": {
+        "summary": "Hold an active call (default dialer only)",
+        "parameters": [
+          {"name": "id", "in": "path", "required": true, "schema": {"type": "string"}}
+        ],
+        "responses": {"202": {"description": "Command queued", "content": {"application/json": {"schema": {"type": "object", "properties": {"id": {"type": "string"}, "call_id": {"type": "string"}, "action": {"type": "string"}, "state": {"type": "string"}, "created_at_ms": {"type": "integer"}}}}}}, "401": {"$ref": "#/components/responses/Unauthorized"}, "404": {"description": "call_not_found"}, "409": {"description": "call_not_ringing | call_not_live | call_not_active | call_not_held | default_dialer_required"}},
+        "description": "Requires the app to be the user-selected default dialer; otherwise 409 default_dialer_required."
+      }
+    },
+    "/api/v1/calls/{id}/unhold": {
+      "post": {
+        "summary": "Resume a held call (default dialer only)",
+        "parameters": [
+          {"name": "id", "in": "path", "required": true, "schema": {"type": "string"}}
+        ],
+        "responses": {"202": {"description": "Command queued", "content": {"application/json": {"schema": {"type": "object", "properties": {"id": {"type": "string"}, "call_id": {"type": "string"}, "action": {"type": "string"}, "state": {"type": "string"}, "created_at_ms": {"type": "integer"}}}}}}, "401": {"$ref": "#/components/responses/Unauthorized"}, "404": {"description": "call_not_found"}, "409": {"description": "call_not_ringing | call_not_live | call_not_active | call_not_held | default_dialer_required"}},
+        "description": "Requires the app to be the user-selected default dialer."
+      }
+    },
+    "/api/v1/calls/{id}/mute": {
+      "post": {
+        "summary": "Mute the microphone (default dialer only)",
+        "parameters": [
+          {"name": "id", "in": "path", "required": true, "schema": {"type": "string"}}
+        ],
+        "responses": {"202": {"description": "Command queued", "content": {"application/json": {"schema": {"type": "object", "properties": {"id": {"type": "string"}, "call_id": {"type": "string"}, "action": {"type": "string"}, "state": {"type": "string"}, "created_at_ms": {"type": "integer"}}}}}}, "401": {"$ref": "#/components/responses/Unauthorized"}, "404": {"description": "call_not_found"}, "409": {"description": "call_not_ringing | call_not_live | call_not_active | call_not_held | default_dialer_required"}},
+        "description": "Requires the app to be the user-selected default dialer."
+      }
+    },
+    "/api/v1/calls/{id}/unmute": {
+      "post": {
+        "summary": "Unmute the microphone (default dialer only)",
+        "parameters": [
+          {"name": "id", "in": "path", "required": true, "schema": {"type": "string"}}
+        ],
+        "responses": {"202": {"description": "Command queued", "content": {"application/json": {"schema": {"type": "object", "properties": {"id": {"type": "string"}, "call_id": {"type": "string"}, "action": {"type": "string"}, "state": {"type": "string"}, "created_at_ms": {"type": "integer"}}}}}}, "401": {"$ref": "#/components/responses/Unauthorized"}, "404": {"description": "call_not_found"}, "409": {"description": "call_not_ringing | call_not_live | call_not_active | call_not_held | default_dialer_required"}},
+        "description": "Requires the app to be the user-selected default dialer."
+      }
+    },
+    "/api/v1/calls/{id}/route": {
+      "post": {
+        "summary": "Change the call audio route (default dialer only)",
+        "parameters": [
+          {"name": "id", "in": "path", "required": true, "schema": {"type": "string"}}
+        ],
+        "responses": {"202": {"description": "Command queued", "content": {"application/json": {"schema": {"type": "object", "properties": {"id": {"type": "string"}, "call_id": {"type": "string"}, "action": {"type": "string"}, "state": {"type": "string"}, "created_at_ms": {"type": "integer"}}}}}}, "401": {"$ref": "#/components/responses/Unauthorized"}, "404": {"description": "call_not_found"}, "409": {"description": "call_not_ringing | call_not_live | call_not_active | call_not_held | default_dialer_required"}, "400": {"description": "invalid_route"}},
+        "description": "Requires the app to be the user-selected default dialer. Audio stays on the phone's own telephony audio path; no cellular call audio is streamed.",
+        "requestBody": {"required": false, "content": {"application/json": {"schema": {"$ref": "#/components/schemas/RouteRequest"}}}}
+      }
+    },
+    "/api/v1/calls/{id}/dtmf": {
+      "post": {
+        "summary": "Send DTMF tones during an active call (default dialer only)",
+        "parameters": [
+          {"name": "id", "in": "path", "required": true, "schema": {"type": "string"}}
+        ],
+        "responses": {"202": {"description": "Command queued", "content": {"application/json": {"schema": {"type": "object", "properties": {"id": {"type": "string"}, "call_id": {"type": "string"}, "action": {"type": "string"}, "state": {"type": "string"}, "created_at_ms": {"type": "integer"}}}}}}, "401": {"$ref": "#/components/responses/Unauthorized"}, "404": {"description": "call_not_found"}, "409": {"description": "call_not_ringing | call_not_live | call_not_active | call_not_held | default_dialer_required"}, "400": {"description": "invalid_dtmf"}},
+        "description": "Requires the app to be the user-selected default dialer.",
+        "requestBody": {"required": false, "content": {"application/json": {"schema": {"$ref": "#/components/schemas/DtmfRequest"}}}}
+      }
+    },
+    "/api/v1/dev/inject-call": {
+      "post": {
+        "summary": "Simulate an inbound ringing call (only when the gateway runs with simulate=true; never available in the Android app)",
+        "requestBody": {"required": false, "content": {"application/json": {"schema": {"type": "object", "properties": {"from": {"type": "string"}, "simSlot": {"type": "integer", "nullable": true}}}}}},
+        "responses": {"201": {"description": "Simulated ringing call created", "content": {"application/json": {"schema": {"type": "object", "properties": {"id": {"type": "string"}, "status": {"type": "string"}, "from": {"type": "string"}}}}}}, "404": {"description": "not_found (simulation disabled)"}, "401": {"$ref": "#/components/responses/Unauthorized"}}
       }
     },
     "/api/v1/sim": {
@@ -138,12 +293,19 @@
     },
     "schemas": {
       "Health": {"type": "object", "properties": {"status": {"type": "string"}, "service": {"type": "string"}, "version": {"type": "string"}, "device_name": {"type": "string"}, "scheme": {"type": "string"}, "auth_required": {"type": "boolean"}}},
-      "Status": {"type": "object", "properties": {"service": {"type": "string"}, "version": {"type": "string"}, "device_name": {"type": "string"}, "running": {"type": "boolean"}, "uptime_sec": {"type": "integer"}, "port": {"type": "integer"}, "scheme": {"type": "string"}, "tls_enabled": {"type": "boolean"}, "tls_fingerprint_sha256": {"type": "string", "nullable": true}, "auth_configured": {"type": "boolean"}, "listeners": {"type": "array", "items": {"type": "string"}}, "interfaces": {"type": "array", "items": {"$ref": "#/components/schemas/NetInterface"}}, "sims": {"type": "array", "items": {"$ref": "#/components/schemas/Sim"}}, "counts": {"type": "object"}, "offline_mode": {"type": "boolean"}}},
+      "Status": {"type": "object", "properties": {"service": {"type": "string"}, "version": {"type": "string"}, "device_name": {"type": "string"}, "running": {"type": "boolean"}, "uptime_sec": {"type": "integer"}, "port": {"type": "integer"}, "scheme": {"type": "string"}, "tls_enabled": {"type": "boolean"}, "tls_fingerprint_sha256": {"type": "string", "nullable": true}, "auth_configured": {"type": "boolean"}, "listeners": {"type": "array", "items": {"type": "string"}}, "interfaces": {"type": "array", "items": {"$ref": "#/components/schemas/NetInterface"}}, "sims": {"type": "array", "items": {"$ref": "#/components/schemas/Sim"}}, "counts": {"type": "object", "properties": {"inbound": {"type": "integer"}, "outbound": {"type": "integer"}, "queued": {"type": "integer"}, "calls_inbound": {"type": "integer"}, "calls_outbound": {"type": "integer"}, "calls_live": {"type": "integer"}, "call_commands_pending": {"type": "integer"}}}, "offline_mode": {"type": "boolean"}, "telephony": {"type": "object", "description": "Runtime phone capabilities reported by the Android app", "properties": {"default_dialer": {"type": "boolean"}, "can_place_calls": {"type": "boolean"}, "can_answer_calls": {"type": "boolean"}, "can_read_call_log": {"type": "boolean"}}}}},
       "NetInterface": {"type": "object", "properties": {"name": {"type": "string"}, "kind": {"type": "string", "enum": ["wifi", "ethernet", "vpn", "cellular", "loopback", "other"]}, "addresses": {"type": "array", "items": {"type": "string"}}, "is_active": {"type": "boolean"}, "is_vpn": {"type": "boolean"}, "api_enabled": {"type": "boolean"}, "discovery_enabled": {"type": "boolean"}}},
       "Sim": {"type": "object", "properties": {"slot": {"type": "integer"}, "subscription_id": {"type": "integer"}, "carrier": {"type": "string"}, "state": {"type": "string"}}},
       "Message": {"type": "object", "properties": {"id": {"type": "string"}, "direction": {"type": "string", "enum": ["in", "out"]}, "peer": {"type": "string"}, "body": {"type": "string"}, "status": {"type": "string"}, "sim_slot": {"type": "integer", "nullable": true}, "subscription_id": {"type": "integer", "nullable": true}, "carrier": {"type": "string", "nullable": true}, "timestamp_ms": {"type": "integer"}, "created_at_ms": {"type": "integer"}, "updated_at_ms": {"type": "integer"}, "sent_result_code": {"type": "integer", "nullable": true}, "delivery_result_code": {"type": "integer", "nullable": true}, "error": {"type": "string"}, "segments": {"type": "integer"}}},
       "MessageList": {"type": "object", "properties": {"messages": {"type": "array", "items": {"$ref": "#/components/schemas/Message"}}, "total": {"type": "integer"}, "limit": {"type": "integer"}, "offset": {"type": "integer"}}},
-      "SendRequest": {"type": "object", "required": ["to", "body"], "properties": {"to": {"type": "string", "description": "Destination number (E.164 or short code)"}, "body": {"type": "string", "maxLength": 16000}, "simSlot": {"type": "integer", "description": "Optional SIM slot index for dual-SIM devices"}}}
+      "SendRequest": {"type": "object", "required": ["to", "body"], "properties": {"to": {"type": "string", "description": "Destination number (E.164 or short code)"}, "body": {"type": "string", "maxLength": 16000}, "simSlot": {"type": "integer", "description": "Optional SIM slot index for dual-SIM devices"}}},
+      "Call": {"type": "object", "properties": {"id": {"type": "string"}, "direction": {"type": "string", "enum": ["in", "out"]}, "peer": {"type": "string", "description": "Remote number; empty when withheld/unknown"}, "state": {"type": "string", "enum": ["queued", "dialing", "ringing", "active", "held", "ended", "missed", "rejected", "failed"]}, "sim_slot": {"type": "integer", "nullable": true}, "subscription_id": {"type": "integer", "nullable": true}, "carrier": {"type": "string", "nullable": true}, "timestamp_ms": {"type": "integer"}, "created_at_ms": {"type": "integer"}, "updated_at_ms": {"type": "integer"}, "connected_at_ms": {"type": "integer", "nullable": true}, "ended_at_ms": {"type": "integer", "nullable": true}, "duration_sec": {"type": "integer", "nullable": true}, "muted": {"type": "boolean"}, "source": {"type": "string", "enum": ["api", "device", "incall", "call_log", "simulate"]}, "provider_id": {"type": "integer", "nullable": true, "description": "Android CallLog row id for imported history"}, "disconnect_cause": {"type": "string"}, "error": {"type": "string"}}},
+      "CallList": {"type": "object", "properties": {"calls": {"type": "array", "items": {"$ref": "#/components/schemas/Call"}}, "total": {"type": "integer"}, "limit": {"type": "integer"}, "offset": {"type": "integer"}}},
+      "PlaceCallRequest": {"type": "object", "required": ["to"], "properties": {"to": {"type": "string", "description": "Destination number. MMI/service codes (*, #) and emergency numbers are rejected."}, "simSlot": {"type": "integer", "description": "Optional SIM slot index (defaults to the first SIM)", "nullable": true}}},
+      "CallCommand": {"type": "object", "properties": {"id": {"type": "string"}, "call_id": {"type": "string"}, "action": {"type": "string", "enum": ["place", "answer", "reject", "hangup", "hold", "unhold", "mute", "unmute", "route", "dtmf"]}, "arg": {"type": "string"}, "sim_slot": {"type": "integer", "nullable": true}, "subscription_id": {"type": "integer", "nullable": true}, "state": {"type": "string", "enum": ["pending", "dispatched", "done", "failed"]}, "created_at_ms": {"type": "integer"}, "updated_at_ms": {"type": "integer"}, "detail": {"type": "string"}}},
+      "CallCommandList": {"type": "object", "properties": {"commands": {"type": "array", "items": {"$ref": "#/components/schemas/CallCommand"}}, "total": {"type": "integer"}, "limit": {"type": "integer"}, "offset": {"type": "integer"}}},
+      "DtmfRequest": {"type": "object", "required": ["digits"], "properties": {"digits": {"type": "string", "description": "DTMF digits 0-9 * # (1-32 chars)"}}},
+      "RouteRequest": {"type": "object", "required": ["route"], "properties": {"route": {"type": "string", "enum": ["earpiece", "speaker", "bluetooth", "wired"]}}}
     }
   }
 }

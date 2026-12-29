@@ -463,3 +463,119 @@ pub extern "system" fn Java_net_localgateway_bridge_NativeBridge_nativeListMessa
     .unwrap_or_else(|_| "{\"messages\":[],\"total\":0}".to_string());
     unsafe { string_to_jstring(env, &text) }
 }
+
+// ------------------------------------------------------------------- calls
+
+/// Live call event / update from Android (or call-log backfill with
+/// `"source":"call_log"`). Returns the stored Rust call id as a Java string,
+/// or null when the gateway is not running or the event was unusable.
+#[no_mangle]
+pub extern "system" fn Java_net_localgateway_bridge_NativeBridge_nativeOnCallEvent(
+    env: JNIEnvPtr,
+    _this: *mut c_void,
+    json: JString,
+) -> JString {
+    let text = unsafe { jstring_to_string(env, json) };
+    let out = catch_unwind(AssertUnwindSafe(|| -> Option<String> {
+        let v: crate::model::CallEventIn = serde_json::from_str(&text).ok()?;
+        with_gateway(|g| g.on_call_event(&v)).flatten()
+    }));
+    match out {
+        Ok(Some(id)) => unsafe { string_to_jstring(env, &id) },
+        _ => std::ptr::null_mut(),
+    }
+}
+
+/// JSON array of pending call control commands (marked dispatched on read,
+/// at-most-once). Shape: `Vec<CallCommand>`.
+#[no_mangle]
+pub extern "system" fn Java_net_localgateway_bridge_NativeBridge_nativeTakeCallCommands(
+    env: JNIEnvPtr,
+    _this: *mut c_void,
+) -> JString {
+    let out = catch_unwind(AssertUnwindSafe(|| -> String {
+        match with_gateway(|g| g.take_call_commands()) {
+            Some(cmds) => serde_json::to_string(&cmds).unwrap_or_else(|_| "[]".to_string()),
+            None => "[]".to_string(),
+        }
+    }));
+    let text = out.unwrap_or_else(|_| "[]".to_string());
+    unsafe { string_to_jstring(env, &text) }
+}
+
+/// Result of executing a call control command (ok=1 / ok=0 + human-readable
+/// detail). Returns 0 on success, -1 when not running / unknown command.
+#[no_mangle]
+pub extern "system" fn Java_net_localgateway_bridge_NativeBridge_nativeReportCallCommand(
+    env: JNIEnvPtr,
+    _this: *mut c_void,
+    cmd_id: JString,
+    ok: u8,
+    detail: JString,
+) -> i32 {
+    let id_s = unsafe { jstring_to_string(env, cmd_id) };
+    let detail_s = unsafe { jstring_to_string(env, detail) };
+    let r = catch_unwind(AssertUnwindSafe(|| {
+        with_gateway(|g| {
+            if g.store().get_call_command(&id_s).is_none() {
+                return -1;
+            }
+            g.report_call_command(&id_s, ok != 0, &detail_s);
+            0
+        })
+        .unwrap_or(-1)
+    }));
+    r.unwrap_or(-1)
+}
+
+/// Runtime phone capabilities pushed by the Android frontend:
+/// `{"defaultDialer":bool,"canPlaceCalls":bool,"canAnswerCalls":bool,"canReadCallLog":bool}`
+/// (snake_case keys also accepted).
+#[no_mangle]
+pub extern "system" fn Java_net_localgateway_bridge_NativeBridge_nativeSetPhoneState(
+    env: JNIEnvPtr,
+    _this: *mut c_void,
+    json: JString,
+) -> i32 {
+    let text = unsafe { jstring_to_string(env, json) };
+    let parsed = catch_unwind(AssertUnwindSafe(|| -> Result<(), String> {
+        let v: serde_json::Value = serde_json::from_str(&text).map_err(|e| e.to_string())?;
+        let flag = |camel: &str, snake: &str| {
+            v.get(camel).or_else(|| v.get(snake)).and_then(|x| x.as_bool()).unwrap_or(false)
+        };
+        let state = crate::model::PhoneState {
+            default_dialer: flag("defaultDialer", "default_dialer"),
+            can_place_calls: flag("canPlaceCalls", "can_place_calls"),
+            can_answer_calls: flag("canAnswerCalls", "can_answer_calls"),
+            can_read_call_log: flag("canReadCallLog", "can_read_call_log"),
+        };
+        with_gateway(|g| g.set_phone_state(state)).ok_or("not running".to_string())?;
+        Ok(())
+    }));
+    match parsed {
+        Ok(Ok(())) => 0,
+        _ => -1,
+    }
+}
+
+/// Convenience for the Kotlin UI: calls page as JSON
+/// (same shape as GET /api/v1/calls).
+#[no_mangle]
+pub extern "system" fn Java_net_localgateway_bridge_NativeBridge_nativeListCalls(
+    env: JNIEnvPtr,
+    _this: *mut c_void,
+    limit: i32,
+    offset: i32,
+) -> JString {
+    let text = catch_unwind(AssertUnwindSafe(|| -> String {
+        match with_gateway(|g| {
+            let (calls, total) = g.store().list_calls(limit.max(1) as usize, offset.max(0) as usize, None, None, None, None, None, None);
+            serde_json::json!({"calls": calls, "total": total}).to_string()
+        }) {
+            Some(s) => s,
+            None => "{\"calls\":[],\"total\":0}".to_string(),
+        }
+    }))
+    .unwrap_or_else(|_| "{\"calls\":[],\"total\":0}".to_string());
+    unsafe { string_to_jstring(env, &text) }
+}

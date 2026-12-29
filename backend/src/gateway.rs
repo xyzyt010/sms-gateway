@@ -11,6 +11,13 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CallActionError {
+    NotFound,
+    Conflict(&'static str),
+    BadRequest(&'static str),
+}
+
 pub enum AuthState {
     Plain {
         username: String,
@@ -80,6 +87,7 @@ pub struct Inner {
     pub started_ms: AtomicI64,
     pub version: AtomicU64,
     pub sims: RwLock<Vec<SimInfo>>,
+    pub phone: RwLock<PhoneState>,
     listeners: RwLock<Vec<String>>,
     tls_fingerprint: RwLock<String>,
     tls_config: RwLock<Option<crate::tls::ServerConfigHandle>>,
@@ -118,6 +126,7 @@ impl Gateway {
                 started_ms: AtomicI64::new(0),
                 version: AtomicU64::new(1),
                 sims: RwLock::new(Vec::new()),
+                phone: RwLock::new(PhoneState::default()),
                 listeners: RwLock::new(Vec::new()),
                 tls_fingerprint: RwLock::new(String::new()),
                 tls_config: RwLock::new(None),
@@ -575,10 +584,386 @@ impl Gateway {
         }
     }
 
+    // ---------------------------------------------------------------- calls
+
+    pub fn set_phone_state(&self, state: PhoneState) {
+        let changed = {
+            let mut cur = self.inner.phone.write().unwrap();
+            if *cur == state {
+                false
+            } else {
+                *cur = state.clone();
+                true
+            }
+        };
+        if changed {
+            self.store().event(
+                "phone_state_changed",
+                &format!(
+                    "default_dialer={} can_place_calls={} can_answer_calls={} can_read_call_log={}",
+                    state.default_dialer, state.can_place_calls, state.can_answer_calls, state.can_read_call_log
+                ),
+                "",
+                "android",
+            );
+            self.bump();
+        }
+    }
+
+    pub fn phone_state(&self) -> PhoneState {
+        self.inner.phone.read().unwrap().clone()
+    }
+
+    fn spawn_delayed(&self, delay_ms: u64, f: impl FnOnce(Gateway) + Send + 'static) {
+        let gw = Gateway { inner: self.inner.clone() };
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+            f(gw);
+        });
+    }
+
+    /// Sets a call state with consistent connected/ended/duration timestamps.
+    /// Terminal calls never change state again (late duplicate events from
+    /// multiple Android sources are harmless no-ops).
+    fn set_call_state(&self, id: &str, state: CallState, cause: &str, duration_override: Option<i64>) -> Option<Call> {
+        let now = now_ms();
+        self.store().update_call(id, |c| {
+            if c.state.is_terminal() {
+                return;
+            }
+            if state.is_terminal() {
+                c.state = state;
+                let ended = now.max(c.timestamp_ms);
+                c.ended_at_ms = Some(ended);
+                c.duration_sec = Some(match duration_override {
+                    Some(d) => d.max(0),
+                    None => match c.connected_at_ms {
+                        Some(conn) => ((ended - conn) / 1000).max(0),
+                        None => 0,
+                    },
+                });
+                if !cause.is_empty() {
+                    c.disconnect_cause = cause.to_string();
+                }
+            } else {
+                c.state = state;
+                if state == CallState::Active && c.connected_at_ms.is_none() {
+                    c.connected_at_ms = Some(now.max(c.timestamp_ms));
+                }
+                c.ended_at_ms = None;
+            }
+        })
+    }
+
+    /// Live call event / partial update from Android. Returns the Rust call id.
+    pub fn on_call_event(&self, ev: &CallEventIn) -> Option<String> {
+        let id = self.store().apply_call_event(ev);
+        if id.is_some() {
+            self.bump();
+        } else {
+            self.store().warn("calls", "ignored call event without id and without state");
+        }
+        id
+    }
+
+    pub fn take_call_commands(&self) -> Vec<CallCommand> {
+        self.store().take_call_commands()
+    }
+
+    /// Queue an outbound call. Emergency numbers are re-checked on-device by
+    /// Kotlin (Android owns the per-country list); the core rejects invalid
+    /// destinations, all MMI / service codes ('*', '#') and the most common
+    /// emergency numbers.
+    pub fn queue_call(&self, to: &str, sim_slot: Option<i64>) -> Result<Call, String> {
+        let to = to.trim();
+        if !crate::util::validate_call_destination(to) {
+            return Err("invalid_destination".to_string());
+        }
+        if crate::util::is_probable_emergency_number(to) {
+            return Err("emergency_number_forbidden".to_string());
+        }
+        let (slot, sub_id) = self.resolve_sim(sim_slot)?;
+        let now = now_ms();
+        let call = Call {
+            id: random_id(),
+            direction: CallDirection::Out,
+            peer: to.to_string(),
+            state: CallState::Queued,
+            sim_slot: slot,
+            subscription_id: sub_id,
+            carrier: None,
+            timestamp_ms: now,
+            created_at_ms: now,
+            updated_at_ms: now,
+            connected_at_ms: None,
+            ended_at_ms: None,
+            duration_sec: None,
+            muted: false,
+            source: "api".to_string(),
+            provider_id: None,
+            disconnect_cause: String::new(),
+            error: String::new(),
+        };
+        self.store().add_call(call.clone());
+        let cmd = self.store().enqueue_call_command(&call.id, "place", to, slot, sub_id);
+        self.bump();
+        if self.config().simulate {
+            let cid = call.id.clone();
+            let cmd_id = cmd.id.clone();
+            self.spawn_delayed(150, move |gw| {
+                gw.store().report_call_command(&cmd_id, true, "simulated");
+                gw.set_call_state(&cid, CallState::Dialing, "", None);
+            });
+            let cid = call.id.clone();
+            self.spawn_delayed(450, move |gw| {
+                gw.set_call_state(&cid, CallState::Active, "", None);
+            });
+            let cid = call.id.clone();
+            self.spawn_delayed(1800, move |gw| {
+                gw.set_call_state(&cid, CallState::Ended, "local_hangup", None);
+            });
+        }
+        Ok(call)
+    }
+
+    /// Developer simulation: create a ringing inbound call (only exposed via
+    /// the dev endpoint when `simulate` is on).
+    pub fn dev_inject_call(&self, from: &str, sim_slot: Option<i64>) -> Call {
+        let (slot, sub_id) = self.resolve_sim(sim_slot).unwrap_or((sim_slot, None));
+        let now = now_ms();
+        let call = Call {
+            id: random_id(),
+            direction: CallDirection::In,
+            peer: from.to_string(),
+            state: CallState::Ringing,
+            sim_slot: slot,
+            subscription_id: sub_id,
+            carrier: None,
+            timestamp_ms: now,
+            created_at_ms: now,
+            updated_at_ms: now,
+            connected_at_ms: None,
+            ended_at_ms: None,
+            duration_sec: None,
+            muted: false,
+            source: "simulate".to_string(),
+            provider_id: None,
+            disconnect_cause: String::new(),
+            error: String::new(),
+        };
+        self.store().add_call(call.clone());
+        self.bump();
+        call
+    }
+
+    /// Validate + enqueue a call control action. `arg` carries the route name
+    /// for `route` and digits for `dtmf` (validated by the HTTP layer).
+    pub fn call_action(&self, id: &str, action: &str, arg: &str) -> Result<CallCommand, CallActionError> {
+        let call = self.store().get_call(id).ok_or(CallActionError::NotFound)?;
+        let default_dialer = self.phone_state().default_dialer;
+        let live = !call.state.is_terminal();
+        match action {
+            "answer" | "reject" => {
+                if call.direction != CallDirection::In || call.state != CallState::Ringing {
+                    return Err(CallActionError::Conflict("call_not_ringing"));
+                }
+            }
+            "hangup" => {
+                if !live {
+                    return Err(CallActionError::Conflict("call_not_live"));
+                }
+                if call.state == CallState::Queued {
+                    // Never placed on the radio yet: cancel before dispatch
+                    // when possible; otherwise let Android hang up once it is.
+                    if let Some(cmd) = self.store().cancel_pending_call_command(id, "place", "canceled before dispatch") {
+                        self.set_call_state(id, CallState::Ended, "cancelled", Some(0));
+                        self.bump();
+                        return Ok(cmd);
+                    }
+                }
+            }
+            "hold" | "unhold" | "mute" | "unmute" | "route" | "dtmf" => {
+                if !default_dialer {
+                    return Err(CallActionError::Conflict("default_dialer_required"));
+                }
+                match action {
+                    "hold" => {
+                        if call.state != CallState::Active {
+                            return Err(CallActionError::Conflict("call_not_active"));
+                        }
+                    }
+                    "unhold" => {
+                        if call.state != CallState::Held {
+                            return Err(CallActionError::Conflict("call_not_held"));
+                        }
+                    }
+                    "dtmf" => {
+                        if call.state != CallState::Active {
+                            return Err(CallActionError::Conflict("call_not_active"));
+                        }
+                    }
+                    _ => {
+                        if !matches!(call.state, CallState::Active | CallState::Held) {
+                            return Err(CallActionError::Conflict("call_not_active"));
+                        }
+                    }
+                }
+            }
+            _ => return Err(CallActionError::BadRequest("unknown_action")),
+        }
+        let (sim_slot, subscription_id) = if action == "place" {
+            (call.sim_slot, call.subscription_id)
+        } else {
+            (None, None)
+        };
+        let cmd = self.store().enqueue_call_command(id, action, arg, sim_slot, subscription_id);
+        self.bump();
+        if self.config().simulate {
+            let cmd_id = cmd.id.clone();
+            let cid = call.id.clone();
+            let action_owned = action.to_string();
+            let arg_owned = arg.to_string();
+            self.spawn_delayed(120, move |gw| {
+                gw.simulate_finish_command(&cmd_id, &cid, &action_owned, &arg_owned);
+            });
+        }
+        Ok(cmd)
+    }
+
+    fn simulate_finish_command(&self, cmd_id: &str, call_id: &str, action: &str, arg: &str) {
+        match action {
+            "answer" => {
+                self.store().report_call_command(cmd_id, true, "simulated");
+                self.set_call_state(call_id, CallState::Active, "", None);
+            }
+            "reject" => {
+                // report_call_command transitions Ringing -> Rejected.
+                self.store().report_call_command(cmd_id, true, "simulated");
+            }
+            "hangup" => {
+                self.store().report_call_command(cmd_id, true, "simulated");
+                let cur = self.store().get_call(call_id);
+                match cur.map(|c| c.state) {
+                    Some(CallState::Ringing) => {
+                        self.set_call_state(call_id, CallState::Rejected, "local_reject", Some(0));
+                    }
+                    _ => {
+                        self.set_call_state(call_id, CallState::Ended, "local_hangup", None);
+                    }
+                }
+            }
+            "hold" => {
+                self.store().report_call_command(cmd_id, true, "simulated");
+                let cur = self.store().get_call(call_id);
+                if cur.map(|c| c.state == CallState::Active).unwrap_or(false) {
+                    self.set_call_state(call_id, CallState::Held, "", None);
+                }
+            }
+            "unhold" => {
+                self.store().report_call_command(cmd_id, true, "simulated");
+                let cur = self.store().get_call(call_id);
+                if cur.map(|c| c.state == CallState::Held).unwrap_or(false) {
+                    self.set_call_state(call_id, CallState::Active, "", None);
+                }
+            }
+            "mute" | "unmute" | "route" | "dtmf" => {
+                let detail = if action == "dtmf" {
+                    format!("simulated dtmf {arg}")
+                } else if action == "route" {
+                    format!("simulated route {arg}")
+                } else {
+                    "simulated".to_string()
+                };
+                self.store().report_call_command(cmd_id, true, &detail);
+            }
+            _ => {
+                self.store().report_call_command(cmd_id, true, "simulated");
+            }
+        }
+        self.bump();
+    }
+
+    /// Result report from the Android command poller (JNI or simulate).
+    pub fn report_call_command(&self, cmd_id: &str, ok: bool, detail: &str) {
+        let Some(cmd) = self.store().report_call_command(cmd_id, ok, detail) else {
+            self.store().warn("calls", &format!("report_call_command for unknown id {cmd_id}"));
+            return;
+        };
+        if cmd.state == "failed" {
+            if cmd.action == "place" {
+                let msg = if detail.is_empty() { "call placement failed".to_string() } else { detail.to_string() };
+                self.set_call_state(&cmd.call_id, CallState::Failed, "command_failed", Some(0));
+                self.store().update_call(&cmd.call_id, |c| {
+                    if c.state == CallState::Failed {
+                        c.error = msg;
+                    }
+                });
+            }
+            self.bump();
+            return;
+        }
+        if cmd.state == "done" {
+            match cmd.action.as_str() {
+                "place" => {
+                    self.store().update_call(&cmd.call_id, |c| {
+                        if c.state == CallState::Queued {
+                            c.state = CallState::Dialing;
+                        }
+                    });
+                }
+                "reject" => {
+                    let cur = self.store().get_call(&cmd.call_id);
+                    if cur.map(|c| c.state == CallState::Ringing).unwrap_or(false) {
+                        self.set_call_state(&cmd.call_id, CallState::Rejected, "local_reject", Some(0));
+                    }
+                }
+                "hangup" => {
+                    let cur = self.store().get_call(&cmd.call_id);
+                    match cur.map(|c| c.state) {
+                        Some(CallState::Ringing) => {
+                            self.set_call_state(&cmd.call_id, CallState::Rejected, "local_reject", Some(0));
+                        }
+                        Some(CallState::Queued) => {
+                            self.set_call_state(&cmd.call_id, CallState::Ended, "cancelled", Some(0));
+                        }
+                        Some(CallState::Dialing) => {
+                            // Device confirmed the call was ended before it connected.
+                            self.set_call_state(&cmd.call_id, CallState::Ended, "local_hangup", Some(0));
+                        }
+                        _ => {}
+                    }
+                }
+                "hold" => {
+                    let cur = self.store().get_call(&cmd.call_id);
+                    if cur.map(|c| c.state == CallState::Active).unwrap_or(false) {
+                        self.set_call_state(&cmd.call_id, CallState::Held, "", None);
+                    }
+                }
+                "unhold" => {
+                    let cur = self.store().get_call(&cmd.call_id);
+                    if cur.map(|c| c.state == CallState::Held).unwrap_or(false) {
+                        self.set_call_state(&cmd.call_id, CallState::Active, "", None);
+                    }
+                }
+                "mute" => {
+                    self.store().update_call(&cmd.call_id, |c| c.muted = true);
+                }
+                "unmute" => {
+                    self.store().update_call(&cmd.call_id, |c| c.muted = false);
+                }
+                _ => {}
+            }
+        }
+        self.bump();
+    }
+
     pub fn status_json(&self) -> serde_json::Value {
         let cfg = self.config();
         let (inbound, outbound) = self.store().counts();
         let queued = self.store().queued_outbound().len();
+        let (calls_in, calls_out, calls_live) = self.store().call_counts();
+        let call_commands_pending = self.store().pending_call_command_count();
+        let phone = self.phone_state();
         let sims = self.sims();
         let started = self.inner.started_ms.load(Ordering::SeqCst);
         let uptime = if self.is_running() && started > 0 { (now_ms() - started) / 1000 } else { 0 };
@@ -601,7 +986,21 @@ impl Gateway {
             "listeners": listeners,
             "interfaces": cfg.interfaces,
             "sims": sims,
-            "counts": {"inbound": inbound, "outbound": outbound, "queued": queued},
+            "counts": {
+                "inbound": inbound,
+                "outbound": outbound,
+                "queued": queued,
+                "calls_inbound": calls_in,
+                "calls_outbound": calls_out,
+                "calls_live": calls_live,
+                "call_commands_pending": call_commands_pending,
+            },
+            "telephony": {
+                "default_dialer": phone.default_dialer,
+                "can_place_calls": phone.can_place_calls,
+                "can_answer_calls": phone.can_answer_calls,
+                "can_read_call_log": phone.can_read_call_log,
+            },
             "last_received_sms_ms": self.store().last_message_ts(),
             "last_api_request_ms": self.inner.last_api_ms.load(Ordering::SeqCst),
             "last_auth_attempt_ms": self.inner.last_auth_ms.load(Ordering::SeqCst),
