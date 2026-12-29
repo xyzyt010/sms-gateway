@@ -22,8 +22,8 @@ android {
         applicationId = "net.localgateway"
         minSdk = 26
         targetSdk = 34
-        versionCode = 2
-        versionName = "1.0.1"
+        versionCode = 3
+        versionName = "1.0.2"
         ndk {
             // Prebuilt Rust .so files live in src/main/jniLibs/<abi>/libsmsgateway.so
             // (produced by scripts/build-android.sh). arm64-v8a = real phones.

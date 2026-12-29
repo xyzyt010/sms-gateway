@@ -39,11 +39,20 @@ A self-hosted SMS gateway for Android with a Rust core — the same core job as
   Advertisements contain no secrets and no SMS content.
 - **HTTPS** with a locally generated self-signed certificate and a SHA-256
   fingerprint shown in the app for pinning.
-- **Transparency page** in the app: listeners, connections, auth attempts,
-  API requests, logs — plus an explicit "works fully offline" check.
+- **Minimal UI** with three tabs — **Gateway** (local server status,
+  Start/Stop, API access), **Settings** (server, network, messages,
+  permissions, battery, appearance, security) and **Logs** (messages,
+  diagnostics, service log). Dark theme by default, light theme optional in
+  *Settings → Appearance*; native toggle switches for every option.
+- **Older messages via the API**: messages received while the gateway was off
+  are imported on the next start — from the durable pending queue and, with
+  `READ_SMS` granted, by backfilling the newest 500 SMS from the phone's
+  inbox (then incrementally). The API lists everything newest-first by SMS
+  timestamp, with `before` / `offset` paging to walk back through history.
+- **Diagnostics** in the app: listeners, auth attempts, API requests, TLS
+  fingerprint and service log.
 - **Background reliability**: foreground service, `START_STICKY`, restart
-  after reboot (opt-in), durable pending-SMS queue (SMS received while the
-  process is dead is imported on next start), battery guidance for
+  after reboot (opt-in), durable pending-SMS queue, battery guidance for
   aggressive OEMs (Realme/OPPO/Xiaomi/Samsung…).
 
 ## Quick start
@@ -54,8 +63,10 @@ A self-hosted SMS gateway for Android with a Rust core — the same core job as
    **Use v1.0.1 or newer** — the v1.0.0 APKs crashed on launch because of a
    JNI function-table bug; v1.0.1 fixes it. The app opens with no permissions
    granted and does not prompt on launch.
-2. Install on the phone, press **Request permissions** (or **Start**, which
-   asks for them), grant SMS + Phone permissions, then press **Start**.
+2. Install on the phone, open *Settings → Permissions → Grant permissions*
+   (or press **Start Gateway**, which asks for them), grant SMS + Phone
+   permissions (plus *Read SMS history* if you want older inbox messages
+   backfilled), then press **Start Gateway** on the Gateway tab.
    - **Android 13+ sideloaded install:** Android may grey out the **SMS**
      permission ("Restricted setting") for apps installed from an APK file —
      this gates **both** receiving (`RECEIVE_SMS`) and sending (`SEND_SMS`).
@@ -104,13 +115,14 @@ curl -k -u user-xxxx:'password' https://192.168.1.50:8080/api/v1/messages
 
 ## Status / honesty notes
 
-- Tested core: Rust suite (3 JNI-table unit tests + 9 integration tests),
+- Tested core: Rust suite (3 JNI-table unit tests + 10 integration tests),
   host-binary end-to-end over HTTPS (discovery, auth, inject/send/delivery,
   SSE), the host-JVM JNI bridge test (all 14 JNI exports, real `nativeStart`
   with TLS + loopback listener, inbound store, outbound status, credential
   rotation, stop), and a Robolectric JVM launch test proving `MainActivity`
   reaches onResume and shows its UI with no permissions, no native library
-  and no keystore. **On-device testing on your phone (real telephony,
+  and no keystore, plus Robolectric tests for the SMS inbox backfill
+  (`SmsInboxImporterTest`). **On-device testing on your phone (real telephony,
   dual-SIM and aggressive-OEM battery behaviour) is still required before
   relying on it** — see the testing checklist in
   [docs/BUILD.md](docs/BUILD.md).

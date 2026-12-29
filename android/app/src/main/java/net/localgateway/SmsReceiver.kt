@@ -30,12 +30,38 @@ class SmsReceiver : BroadcastReceiver() {
 
     override fun onReceive(context: Context, intent: Intent?) {
         if (intent?.action != Telephony.Sms.Intents.SMS_RECEIVED_ACTION) return
-        val messages = try {
-            Telephony.Sms.Intents.getMessagesFromIntent(intent)
+        data class Incoming(
+            val sender: String,
+            val timestampMs: Long,
+            var body: String,
+            var serviceCenter: String?,
+        )
+        val incoming = try {
+            val parts = Telephony.Sms.Intents.getMessagesFromIntent(intent) ?: return
+            // A concatenated (multipart) SMS arrives as several SmsMessage
+            // parts with the same sender + timestamp. Store it as ONE message
+            // with the full body, matching the row Android keeps in the SMS
+            // inbox provider (the inbox backfill then deduplicates it cleanly).
+            val fallbackTs = System.currentTimeMillis()
+            val byKey = LinkedHashMap<String, Incoming>()
+            for (sms in parts) {
+                val sender = sms.originatingAddress ?: "unknown"
+                val ts = if (sms.timestampMillis > 0) sms.timestampMillis else fallbackTs
+                val key = "$sender|$ts"
+                val part = sms.messageBody ?: ""
+                val existing = byKey[key]
+                if (existing != null) {
+                    existing.body += part
+                    if (existing.serviceCenter == null) existing.serviceCenter = sms.serviceCenterAddress
+                } else {
+                    byKey[key] = Incoming(sender, ts, part, sms.serviceCenterAddress)
+                }
+            }
+            byKey.values.toList()
         } catch (e: Exception) {
             Log.w(TAG, "could not parse SMS intent: ${e.message}")
             return
-        } ?: return
+        }
 
         var wakeLock: PowerManager.WakeLock? = null
         try {
@@ -49,28 +75,25 @@ class SmsReceiver : BroadcastReceiver() {
             val sims = SimInfoProvider.collect(context)
             val simForSub = sims.firstOrNull { it.subscriptionId == subExtra }
 
-            for (sms in messages) {
-                val sender = sms.originatingAddress ?: "unknown"
-                val body = sms.messageBody ?: ""
-                val ts = if (sms.timestampMillis > 0) sms.timestampMillis else System.currentTimeMillis()
+            for (msg in incoming) {
                 val json = JSONObject()
-                    .put("sender", sender)
-                    .put("body", body)
-                    .put("timestampMs", ts)
+                    .put("sender", msg.sender)
+                    .put("body", msg.body)
+                    .put("timestampMs", msg.timestampMs)
                 if (simForSub != null) {
                     json.put("simSlot", simForSub.slot)
                     json.put("subscriptionId", simForSub.subscriptionId)
                     if (simForSub.carrier.isNotEmpty()) json.put("carrier", simForSub.carrier)
                 }
-                sms.serviceCenterAddress?.let { json.put("serviceCenter", it) }
+                msg.serviceCenter?.let { json.put("serviceCenter", it) }
 
                 // Fast path: core already running in this process.
                 if (NativeBridge.isRunning()) {
                     val id = NativeBridge.onSmsReceived(json.toString())
-                    Log.i(TAG, "SMS from $sender (${body.length} chars) -> id=$id")
+                    Log.i(TAG, "SMS from ${msg.sender} (${msg.body.length} chars) -> id=$id")
                 } else {
                     PendingSmsStore.enqueue(context, json.toString())
-                    Log.i(TAG, "SMS from $sender queued (service starting)")
+                    Log.i(TAG, "SMS from ${msg.sender} queued (service starting)")
                 }
             }
         } catch (e: Exception) {

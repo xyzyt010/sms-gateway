@@ -417,7 +417,8 @@ fn route_authed(gw: &Gateway, req: &Request, peer_ip: &str, _actor: &str) -> Opt
         let status = req.q("status").and_then(MessageStatus::parse);
         let sim_slot = req.q("sim").and_then(|v| v.parse().ok());
         let since = req.q("since").and_then(|v| v.parse().ok());
-        let (msgs, total) = gw.store().list_messages(limit, offset, sender, direction, status, sim_slot, since);
+        let before = req.q("before").and_then(|v| v.parse().ok());
+        let (msgs, total) = gw.store().list_messages(limit, offset, sender, direction, status, sim_slot, since, before);
         return Some((200, serde_json::json!({"messages": msgs, "total": total, "limit": limit, "offset": offset})));
     }
 

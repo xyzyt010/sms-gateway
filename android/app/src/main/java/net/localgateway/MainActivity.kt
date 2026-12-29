@@ -1,13 +1,17 @@
 package net.localgateway
 
+import android.Manifest
 import android.app.Activity
+import android.app.AlertDialog
 import android.content.ClipData
 import android.content.ClipboardManager
-import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.content.res.ColorStateList
 import android.graphics.Color
 import android.graphics.Typeface
+import android.graphics.drawable.GradientDrawable
+import android.graphics.drawable.RippleDrawable
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -15,16 +19,20 @@ import android.os.Handler
 import android.os.Looper
 import android.os.PowerManager
 import android.provider.Settings
+import android.text.InputType
 import android.util.TypedValue
+import android.view.Gravity
 import android.view.View
 import android.widget.Button
 import android.widget.EditText
+import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.Switch
 import android.widget.TextView
 import android.widget.Toast
 import net.localgateway.bridge.NativeBridge
+import org.json.JSONArray
 import org.json.JSONObject
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -32,6 +40,14 @@ import java.util.Locale
 
 /**
  * Single-activity UI (framework views only, no AndroidX).
+ *
+ * Layout: app bar, three bottom-navigation tabs and cards on a tinted
+ * background. Dark theme is the default; a light theme is available in
+ * Settings -> Appearance.
+ *   - Gateway  (main): local server status, Start/Stop, API access
+ *   - Settings: server, network, messages, permissions, battery, appearance,
+ *     security
+ *   - Logs:     messages, diagnostics, service log
  *
  * Everything shown here is read from the in-process Rust core (same process
  * as the foreground service) or from local Android APIs. Nothing in this
@@ -43,33 +59,70 @@ class MainActivity : Activity() {
     private val handler = Handler(Looper.getMainLooper())
     private var refreshRunnable: Runnable? = null
 
-    // View refs updated by refresh()
-    private lateinit var statusText: TextView
-    private lateinit var listenersText: TextView
-    private lateinit var simsText: TextView
-    private lateinit var messagesText: TextView
-    private lateinit var transparencyText: TextView
-    private lateinit var logText: TextView
-    private lateinit var credentialsText: TextView
+    private var isDarkTheme = true
+    private val palette: Palette
+        get() = if (isDarkTheme) DARK else LIGHT
+    private var restoredTab = 0
+
+    // Tabs
+    private lateinit var gatewayScroll: ScrollView
+    private lateinit var settingsScroll: ScrollView
+    private lateinit var logsScroll: ScrollView
+    private lateinit var tabViews: List<LinearLayout>
+    private lateinit var tabLabels: List<TextView>
+    private lateinit var tabIndicators: List<View>
+    private var currentTab = 0
+
+    // Gateway tab
+    private lateinit var serverDot: View
+    private lateinit var statusTitle: TextView
+    private lateinit var statusDetail: TextView
+    private lateinit var nativeErrorText: TextView
     private lateinit var startStopButton: Button
-    private lateinit var interfacesContainer: LinearLayout
+    private lateinit var urlValue: TextView
+    private lateinit var userValue: TextView
+    private lateinit var passValue: TextView
+    private lateinit var tokenValue: TextView
+    private lateinit var credentialWarningText: TextView
+    private lateinit var showPassButton: Button
+
+    // Settings tab
+    private lateinit var portEdit: EditText
     private lateinit var autoStartSwitch: Switch
     private lateinit var tlsSwitch: Switch
     private lateinit var logBodiesSwitch: Switch
-    private lateinit var portEdit: EditText
-    private lateinit var permText: TextView
-    private lateinit var batteryText: TextView
+    private lateinit var importHistorySwitch: Switch
+    private lateinit var darkThemeSwitch: Switch
+    private lateinit var interfacesContainer: LinearLayout
+    private lateinit var simsText: TextView
+    private lateinit var permStatusViews: Map<String, TextView>
+    private lateinit var permHintText: TextView
+    private lateinit var batteryStatusText: TextView
+    private lateinit var batteryHintText: TextView
+    private lateinit var batteryExemptButton: Button
+
+    // Logs tab
+    private lateinit var messagesText: TextView
+    private lateinit var diagnosticsText: TextView
+    private lateinit var logText: TextView
 
     private var currentIfaces: List<NetworkInfoProvider.Iface> = emptyList()
+    private var lastListeners: List<String> = emptyList()
+    private var lastRunning: Boolean? = null
     private var passwordVisible = false
+    private var bindingSettings = false
     private var uiReady = false
 
     override fun onCreate(savedInstanceState: Bundle?) {
+        isDarkTheme = ThemePrefs.isDark(this)
+        setTheme(if (isDarkTheme) R.style.AppTheme else R.style.AppTheme_Light)
         super.onCreate(savedInstanceState)
+        restoredTab = savedInstanceState?.getInt(KEY_TAB, 0) ?: 0
         credsStore = CredentialStore(this)
         // The app must open and show its UI with NO permissions granted and
         // without prompting for anything on first launch. Permissions are
-        // requested only when the user taps "Request permissions" or "Start".
+        // requested only when the user taps "Grant permissions" or
+        // "Start Gateway".
         uiReady = try {
             setContentView(buildUi())
             true
@@ -88,18 +141,26 @@ class MainActivity : Activity() {
         }
     }
 
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        outState.putInt(KEY_TAB, currentTab)
+    }
+
     /** Last-resort UI so even an unexpected UI-construction failure shows a screen. */
     private fun showFallbackUi(t: Throwable) {
         try {
             val tv = TextView(this).apply {
                 setPadding(dp(24), dp(48), dp(24), dp(24))
                 textSize = 14f
-                setTextColor(Color.BLACK)
-                text = "SMS Gateway (Local)\n\n" +
+                setTextColor(Color.WHITE)
+                text = "SMS Gateway\n\n" +
                     "The main screen failed to initialise (${t.javaClass.simpleName}: ${t.message}).\n\n" +
                     "The app is still open. Reopen it, or reinstall the latest APK."
             }
-            setContentView(ScrollView(this).apply { addView(tv) })
+            setContentView(ScrollView(this).apply {
+                setBackgroundColor(Color.parseColor("#0E1311"))
+                addView(tv)
+            })
         } catch (t2: Throwable) {
             android.util.Log.e("MainActivity", "fallback UI failed", t2)
         }
@@ -126,179 +187,449 @@ class MainActivity : Activity() {
     private fun buildUi(): View {
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(16), dp(16), dp(16), dp(24))
+            setBackgroundColor(palette.bg)
         }
-        val scroll = ScrollView(this).apply { addView(root) }
+        root.addView(buildAppBar())
 
-        // Header
-        root.addView(label("SMS Gateway (Local)", 22f, true))
-        root.addView(label(
-            "Fully local: SMS in/out + authenticated LAN API on this phone. " +
-                "No cloud, no account, no relay, no telemetry. Works with the " +
-                "internet completely blocked.", 13f, false))
-        root.addView(spacer())
-
-        if (!NativeBridge.libraryLoaded) {
-            val err = label("⚠ ${NativeBridge.loadError}", 13f, true, Color.RED)
-            root.addView(err)
-            root.addView(spacer())
+        val content = FrameLayout(this).apply {
+            setBackgroundColor(palette.bg)
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f
+            )
         }
+        gatewayScroll = buildGatewayTab()
+        settingsScroll = buildSettingsTab()
+        logsScroll = buildLogsTab()
+        content.addView(gatewayScroll, FrameLayout.LayoutParams(
+            FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT
+        ))
+        content.addView(settingsScroll, FrameLayout.LayoutParams(
+            FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT
+        ))
+        content.addView(logsScroll, FrameLayout.LayoutParams(
+            FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT
+        ))
+        root.addView(content)
+        root.addView(buildBottomNav())
 
-        // ---- Status / controls ----
-        root.addView(sectionTitle("Server"))
-        statusText = bodyText("")
-        root.addView(statusText)
-        listenersText = monoText("")
-        root.addView(listenersText)
+        showTab(restoredTab.coerceIn(0, 2))
+        return root
+    }
+
+    private fun buildAppBar(): View {
+        val p = palette
+        val bar = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setBackgroundColor(p.appBar)
+            setPadding(dp(20), 0, dp(20), 0)
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, dp(56)
+            )
+        }
+        bar.addView(label("SMS Gateway", 19f, true, p.onAppBar),
+            LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+        bar.addView(label("Local only", 11.5f, false, p.appBarMuted))
+        return bar
+    }
+
+    private fun buildBottomNav(): View {
+        val wrap = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        wrap.addView(View(this).apply {
+            setBackgroundColor(palette.divider)
+            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 1)
+        })
+        val nav = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setBackgroundColor(palette.navBg)
+            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(54))
+        }
+        val labels = listOf("Gateway", "Settings", "Logs")
+        val tabs = mutableListOf<LinearLayout>()
+        val labelsOut = mutableListOf<TextView>()
+        val indicators = mutableListOf<View>()
+        labels.forEachIndexed { index, name ->
+            val indicator = View(this).apply {
+                layoutParams = LinearLayout.LayoutParams(dp(28), dp(3))
+            }
+            val tv = label(name, 13f, false, palette.muted).apply {
+                gravity = Gravity.CENTER
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT
+                ).apply { topMargin = dp(5) }
+            }
+            val tab = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                gravity = Gravity.CENTER
+                isClickable = true
+                isFocusable = true
+                contentDescription = "$name tab"
+                setOnClickListener { showTab(index) }
+                addView(indicator)
+                addView(tv)
+            }
+            nav.addView(tab, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1f))
+            tabs.add(tab)
+            labelsOut.add(tv)
+            indicators.add(indicator)
+        }
+        tabViews = tabs
+        tabLabels = labelsOut
+        tabIndicators = indicators
+        wrap.addView(nav)
+        return wrap
+    }
+
+    private fun showTab(index: Int) {
+        currentTab = index
+        gatewayScroll.visibility = if (index == 0) View.VISIBLE else View.GONE
+        settingsScroll.visibility = if (index == 1) View.VISIBLE else View.GONE
+        logsScroll.visibility = if (index == 2) View.VISIBLE else View.GONE
+        tabViews.forEachIndexed { i, _ ->
+            val selected = i == index
+            tabIndicators[i].background = if (selected) rounded(palette.primary, 2) else null
+            tabLabels[i].setTextColor(if (selected) palette.primary else palette.muted)
+            tabLabels[i].typeface = if (selected) Typeface.DEFAULT_BOLD
+                else Typeface.create(Typeface.DEFAULT, Typeface.NORMAL)
+        }
+        if (uiReady) {
+            if (index == 1) {
+                guard("permissions") { refreshPermissionsAndBattery() }
+                guard("interfaces") { refreshInterfaces() }
+            } else if (index == 2) {
+                guard("messages") { refreshMessages() }
+                guard("log") { refreshLog() }
+            }
+        }
+    }
+
+    // ------------------------------------------------------------ Gateway tab
+
+    private fun buildGatewayTab(): ScrollView {
+        val root = column()
+
+        // ---- Local server ----
+        val serverCard = newCard()
+        addCardTitle(serverCard, "Local server")
+
+        val statusRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, dp(12), 0, 0)
+        }
+        serverDot = View(this).apply {
+            background = circle(palette.muted)
+            layoutParams = LinearLayout.LayoutParams(dp(10), dp(10)).apply { rightMargin = dp(10) }
+        }
+        statusRow.addView(serverDot)
+        statusTitle = label("Stopped", 18f, true, palette.text)
+        statusRow.addView(statusTitle)
+        serverCard.addView(statusRow)
+
+        statusDetail = label("Not listening", 12.5f, false, palette.muted).apply {
+            setPadding(dp(20), dp(5), 0, 0)
+        }
+        serverCard.addView(statusDetail)
+
+        nativeErrorText = label("", 12f, false, palette.danger).apply {
+            visibility = View.GONE
+            setPadding(dp(20), dp(5), 0, 0)
+        }
+        serverCard.addView(nativeErrorText)
 
         startStopButton = Button(this).apply {
+            text = "Start Gateway"
+            isAllCaps = false
+            textSize = 15f
+            typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+            gravity = Gravity.CENTER
+            stateListAnimator = null
+            minWidth = 0
+            minimumWidth = 0
+            minHeight = 0
+            minimumHeight = 0
+            includeFontPadding = false
             setOnClickListener { onStartStopClicked() }
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, dp(48)
+            ).apply { topMargin = dp(16) }
         }
-        root.addView(startStopButton)
+        applyPrimaryStyle(startStopButton)
+        serverCard.addView(startStopButton)
+        root.addView(serverCard, cardLayoutParams(0))
 
-        val initialSettings = credsStore.loadSettings()
-        autoStartSwitch = switchRow("Start automatically after reboot", initialSettings.gatewayEnabled) { checked ->
-            credsStore.updateSettings { it.copy(gatewayEnabled = checked) }
-            toast(if (checked) "Auto-start on" else "Auto-start off")
+        // ---- API access ----
+        val apiCard = newCard()
+        addCardTitle(apiCard, "API access")
+        urlValue = addKeyValue(apiCard, "URL", "—")
+        urlValue.setTextColor(palette.muted)
+        userValue = addKeyValue(apiCard, "Username", "—")
+        passValue = addKeyValue(apiCard, "Password", "••••••••••••••••")
+        tokenValue = addKeyValue(apiCard, "Token", "—")
+        credentialWarningText = label("", 12f, false, palette.danger).apply {
+            visibility = View.GONE
+            setPadding(0, dp(4), 0, 0)
         }
-        root.addView(autoStartSwitch)
+        apiCard.addView(credentialWarningText)
 
-        tlsSwitch = switchRow("HTTPS (self-signed certificate)", initialSettings.tlsEnabled) { checked ->
+        val btnRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = dp(12) }
+        }
+        btnRow.addView(
+            outlineButton("Copy credentials") { copyCredentials() },
+            LinearLayout.LayoutParams(0, dp(42), 1f).apply { rightMargin = dp(8) }
+        )
+        showPassButton = outlineButton("Show password") { togglePassword() }
+        btnRow.addView(showPassButton, LinearLayout.LayoutParams(0, dp(42), 1f))
+        apiCard.addView(btnRow)
+        root.addView(apiCard, cardLayoutParams())
+
+        return wrapScroll(root)
+    }
+
+    // ------------------------------------------------------------ Settings tab
+
+    private fun buildSettingsTab(): ScrollView {
+        val root = column()
+        val initial = credsStore.loadSettings()
+
+        // ---- Server ----
+        val serverCard = newCard()
+        addCardTitle(serverCard, "Server")
+
+        val portRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        portRow.setPadding(0, dp(12), 0, dp(6))
+        portRow.addView(label("Port", 14f, false, palette.text),
+            LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+        portEdit = EditText(this).apply {
+            inputType = InputType.TYPE_CLASS_NUMBER
+            setText("8080")
+            textSize = 14f
+            setTextColor(palette.text)
+            gravity = Gravity.CENTER
+            setSingleLine(true)
+            background = rounded(palette.input, 8, 1, palette.stroke)
+            setPadding(dp(8), dp(8), dp(8), dp(8))
+        }
+        portRow.addView(portEdit, LinearLayout.LayoutParams(dp(80), LinearLayout.LayoutParams.WRAP_CONTENT))
+        portRow.addView(
+            outlineButton("Apply") { applyPort() },
+            LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, dp(38)).apply { leftMargin = dp(8) }
+        )
+        serverCard.addView(portRow)
+        addDivider(serverCard)
+        tlsSwitch = addSwitchRow(serverCard, "HTTPS", "Self-signed TLS certificate", initial.tlsEnabled) { checked ->
             credsStore.updateSettings { it.copy(tlsEnabled = checked) }
             if (NativeBridge.isRunning()) NativeBridge.updateRuntimeOptions(null, checked)
-            toast(if (checked) "HTTPS on" else "HTTPS off — API is plain HTTP on your LAN only")
-            refreshStatus()
+            toast(if (checked) "HTTPS on" else "HTTPS off")
+            guard("status") { refreshStatus() }
         }
-        root.addView(tlsSwitch)
-
-        logBodiesSwitch = switchRow("Log SMS bodies in audit log (not recommended)", initialSettings.logBodies) { checked ->
+        autoStartSwitch = addSwitchRow(serverCard, "Start on boot", "After the phone restarts", initial.gatewayEnabled) { checked ->
+            credsStore.updateSettings { it.copy(gatewayEnabled = checked) }
+            toast(if (checked) "Start on boot enabled" else "Start on boot disabled")
+        }
+        logBodiesSwitch = addSwitchRow(serverCard, "Log SMS bodies", "Store message text in the local log", initial.logBodies) { checked ->
             credsStore.updateSettings { it.copy(logBodies = checked) }
             toast("Applies on next service start")
         }
-        root.addView(logBodiesSwitch)
+        root.addView(serverCard, cardLayoutParams(0))
 
-        val portRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        portRow.addView(label("Port:", 14f, false).apply {
-            setPadding(0, dp(8), dp(8), 0)
-        })
-        portEdit = EditText(this).apply {
-            inputType = android.text.InputType.TYPE_CLASS_NUMBER
-            setText("8080")
-            layoutParams = LinearLayout.LayoutParams(dp(96), LinearLayout.LayoutParams.WRAP_CONTENT)
-        }
-        portRow.addView(portEdit)
-        portRow.addView(Button(this).apply {
-            text = "Apply"
-            setOnClickListener {
-                val p = portEdit.text.toString().toIntOrNull()
-                if (p == null || p !in 1024..65535) {
-                    toast("Port must be 1024–65535")
-                    return@setOnClickListener
-                }
-                credsStore.updateSettings { it.copy(port = p) }
-                if (NativeBridge.isRunning()) NativeBridge.updateRuntimeOptions(p, null)
-                toast("Port $p (applies ${if (NativeBridge.isRunning()) "now" else "on next start"})")
-                refreshStatus()
-            }
-        })
-        root.addView(portRow)
-        root.addView(spacer())
-
-        // ---- Credentials ----
-        root.addView(sectionTitle("API credentials"))
-        root.addView(bodyText(
-            "Clients authenticate with these (HTTP Basic or Bearer token). " +
-                "Stored encrypted with Android Keystore; shown only here; " +
-                "never sent anywhere except to clients you give them to."))
-        credentialsText = monoText("")
-        root.addView(credentialsText)
-        val credRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        credRow.addView(smallButton("Copy all") { copyCredentials() })
-        credRow.addView(smallButton("Show password") { btn ->
-            passwordVisible = !passwordVisible
-            btn.text = if (passwordVisible) "Hide password" else "Show password"
-            refreshCredentials()
-        })
-        credRow.addView(smallButton("Regenerate") {
-            val fresh = credsStore.regenerateCredentials()
-            if (NativeBridge.isRunning()) {
-                NativeBridge.updateCredentials(fresh.username, fresh.password, fresh.token)
-            }
-            refreshCredentials()
-            toast("New credentials generated — old ones stop working immediately")
-        })
-        root.addView(credRow)
-        root.addView(spacer())
-
-        // ---- Interfaces ----
-        root.addView(sectionTitle("Network interfaces"))
-        root.addView(bodyText(
-            "API access and discovery are independent per interface. " +
-                "VPN interfaces (Tailscale, ZeroTier…) are off until you enable " +
-                "them. Nothing listens on an interface you disabled."))
+        // ---- Network (+ SIMs) ----
+        val netCard = newCard()
+        addCardTitle(netCard, "Network")
         interfacesContainer = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        root.addView(interfacesContainer)
-        root.addView(smallButton("Refresh interfaces") { refreshInterfaces() })
-        root.addView(spacer())
-
-        // ---- SIMs ----
-        root.addView(sectionTitle("SIMs"))
-        simsText = bodyText("")
-        root.addView(simsText)
-        root.addView(spacer())
+        netCard.addView(interfacesContainer)
+        netCard.addView(
+            outlineButton("Refresh interfaces") { guard("interfaces") { refreshInterfaces() } },
+            LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, dp(36)).apply {
+                topMargin = dp(6)
+                bottomMargin = dp(4)
+            }
+        )
+        addDivider(netCard)
+        netCard.addView(label("SIMs", 12f, true, palette.muted).apply {
+            setPadding(0, dp(8), 0, dp(4))
+        })
+        simsText = label("—", 13f, false, palette.text).apply {
+            setLineSpacing(dp(2).toFloat(), 1f)
+        }
+        netCard.addView(simsText)
+        root.addView(netCard, cardLayoutParams())
 
         // ---- Messages ----
-        root.addView(sectionTitle("Latest messages"))
-        messagesText = bodyText("")
-        root.addView(messagesText)
-        root.addView(smallButton("Refresh messages") { refreshMessages() })
-        root.addView(spacer())
+        val msgSettingsCard = newCard()
+        addCardTitle(msgSettingsCard, "Messages")
+        importHistorySwitch = addSwitchRow(
+            msgSettingsCard,
+            "Import SMS history",
+            "Backfill older messages from the phone inbox when the API was off",
+            initial.importHistory
+        ) { checked ->
+            credsStore.updateSettings { it.copy(importHistory = checked) }
+            toast(if (checked) "SMS history import on" else "SMS history import off")
+        }
+        root.addView(msgSettingsCard, cardLayoutParams())
 
-        // ---- Permissions & battery ----
-        root.addView(sectionTitle("Permissions & background reliability"))
-        permText = bodyText("")
-        root.addView(permText)
-        root.addView(smallButton("Request permissions") { requestNeededPermissions() })
-        batteryText = bodyText("")
-        root.addView(batteryText)
-        root.addView(smallButton("Exempt from battery optimization") { requestBatteryExemption() })
-        root.addView(smallButton("Battery settings") {
-            tryStart(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
-        })
-        root.addView(smallButton("App settings") {
-            tryStart(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:$packageName")))
-        })
-        root.addView(spacer())
+        // ---- Permissions ----
+        val permCard = newCard()
+        addCardTitle(permCard, "Permissions")
+        val permRows = listOf(
+            "receive" to "Receive SMS",
+            "send" to "Send SMS",
+            "read" to "Read SMS history",
+            "phone" to "Phone state (SIM info)",
+            "notifications" to "Notifications",
+        )
+        val statusMap = mutableMapOf<String, TextView>()
+        for ((key, title) in permRows) {
+            val row = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(0, dp(7), 0, dp(7))
+            }
+            row.addView(label(title, 14f, false, palette.text),
+                LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+            val status = label("—", 13f, false, palette.muted)
+            row.addView(status)
+            permCard.addView(row)
+            statusMap[key] = status
+        }
+        permStatusViews = statusMap
+        permHintText = label(
+            "Android 13+: if SMS stays off or is greyed out, allow restricted settings in App info.",
+            12f, false, palette.muted
+        ).apply {
+            setPadding(0, dp(4), 0, dp(2))
+            setLineSpacing(dp(2).toFloat(), 1f)
+        }
+        permCard.addView(permHintText)
+        permCard.addView(
+            outlineButton("Grant permissions") { requestNeededPermissions() },
+            LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, dp(42)).apply { topMargin = dp(10) }
+        )
+        root.addView(permCard, cardLayoutParams())
 
-        // ---- Transparency / diagnostics ----
-        root.addView(sectionTitle("Transparency & diagnostics"))
-        transparencyText = monoText("")
-        root.addView(transparencyText)
-        root.addView(label("Local service log (newest last):", 12f, true))
-        logText = monoText("")
-        root.addView(logText)
-        root.addView(smallButton("Refresh diagnostics") { refreshStatus(); refreshLog() })
-        root.addView(spacer())
-        root.addView(bodyText(
-            "Offline check: turn airplane mode on (keeping Wi-Fi/other LAN on) or " +
-                "block internet at your router — the API, discovery and SMS keep " +
-                "working, because none of them use the internet. This app makes " +
-                "no outbound connections at all."))
+        // ---- Battery ----
+        val batteryCard = newCard()
+        addCardTitle(batteryCard, "Battery")
+        val battRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, dp(10), 0, dp(4))
+        }
+        battRow.addView(label("Battery optimization", 14f, false, palette.text),
+            LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+        batteryStatusText = label("—", 13f, false, palette.muted)
+        battRow.addView(batteryStatusText)
+        batteryCard.addView(battRow)
+        batteryHintText = label("", 12f, false, palette.muted).apply {
+            setLineSpacing(dp(2).toFloat(), 1f)
+            setPadding(0, dp(2), 0, dp(4))
+        }
+        batteryCard.addView(batteryHintText)
+        val battButtons = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = dp(8) }
+        }
+        batteryExemptButton = outlineButton("Exempt") { requestBatteryExemption() }
+        battButtons.addView(batteryExemptButton,
+            LinearLayout.LayoutParams(0, dp(40), 1f).apply { rightMargin = dp(8) })
+        battButtons.addView(
+            outlineButton("App settings") {
+                tryStart(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:$packageName")))
+            },
+            LinearLayout.LayoutParams(0, dp(40), 1f)
+        )
+        batteryCard.addView(battButtons)
+        root.addView(batteryCard, cardLayoutParams())
 
-        return scroll
+        // ---- Appearance ----
+        val appearanceCard = newCard()
+        addCardTitle(appearanceCard, "Appearance")
+        darkThemeSwitch = addSwitchRow(
+            appearanceCard,
+            "Dark theme",
+            "Use the dark interface (off = light)",
+            isDarkTheme
+        ) { checked ->
+            if (checked != isDarkTheme) {
+                ThemePrefs.setDark(this, checked)
+                recreate()
+            }
+        }
+        root.addView(appearanceCard, cardLayoutParams())
+
+        // ---- Security ----
+        val secCard = newCard()
+        addCardTitle(secCard, "Security")
+        secCard.addView(label(
+            "Regenerating credentials immediately disconnects existing clients.",
+            12.5f, false, palette.muted
+        ).apply { setPadding(0, dp(6), 0, dp(10)) })
+        secCard.addView(
+            outlineButton("Regenerate credentials", danger = true) { confirmRegenerate() },
+            LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, dp(42))
+        )
+        root.addView(secCard, cardLayoutParams())
+
+        return wrapScroll(root)
+    }
+
+    // ------------------------------------------------------------ Logs tab
+
+    private fun buildLogsTab(): ScrollView {
+        val root = column()
+
+        val msgCard = newCard()
+        addCardTitle(msgCard, "Messages")
+        messagesText = label("—", 13f, false, palette.text).apply {
+            setPadding(0, dp(8), 0, 0)
+            setLineSpacing(dp(3).toFloat(), 1f)
+        }
+        msgCard.addView(messagesText)
+        msgCard.addView(
+            outlineButton("Refresh") {
+                guard("messages") { refreshMessages() }
+                guard("log") { refreshLog() }
+            },
+            LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, dp(36)).apply { topMargin = dp(10) }
+        )
+        root.addView(msgCard, cardLayoutParams(0))
+
+        val diagCard = newCard()
+        addCardTitle(diagCard, "Diagnostics")
+        diagnosticsText = monoLabel("", 12f, palette.muted, selectable = true).apply {
+            setPadding(0, dp(8), 0, 0)
+            setLineSpacing(dp(3).toFloat(), 1f)
+        }
+        diagCard.addView(diagnosticsText)
+        root.addView(diagCard, cardLayoutParams())
+
+        val logCard = newCard()
+        addCardTitle(logCard, "Service log")
+        logText = monoLabel("", 11.5f, palette.muted, selectable = true).apply {
+            setPadding(0, dp(8), 0, 0)
+            setLineSpacing(dp(2).toFloat(), 1f)
+        }
+        logCard.addView(logText)
+        root.addView(logCard, cardLayoutParams())
+
+        return wrapScroll(root)
     }
 
     // ------------------------------------------------------------ refresh
 
     private fun refreshAll() {
         if (!uiReady) return
-        guard("settings") {
-            val settings = credsStore.loadSettings()
-            autoStartSwitch.isChecked = settings.gatewayEnabled
-            tlsSwitch.isChecked = settings.tlsEnabled
-            logBodiesSwitch.isChecked = settings.logBodies
-            portEdit.setText(settings.port.toString())
-        }
+        guard("settings") { bindSettings() }
         guard("credentials") { refreshCredentials() }
         guard("interfaces") { refreshInterfaces() }
         guard("status") { refreshStatus() }
@@ -307,7 +638,7 @@ class MainActivity : Activity() {
     }
 
     /** Run one UI refresh step; an unexpected failure must never kill the app. */
-    private inline fun guard(what: String, block: () -> Unit) {
+    private fun guard(what: String, block: () -> Unit) {
         try {
             block()
         } catch (t: Throwable) {
@@ -320,7 +651,10 @@ class MainActivity : Activity() {
         val r = object : Runnable {
             override fun run() {
                 try {
-                    if (uiReady) refreshStatus()
+                    if (uiReady) {
+                        refreshStatus()
+                        if (currentTab == 2) refreshMessages()
+                    }
                 } catch (t: Throwable) {
                     android.util.Log.e("MainActivity", "periodic refresh failed", t)
                 }
@@ -336,14 +670,38 @@ class MainActivity : Activity() {
         refreshRunnable = null
     }
 
+    private fun bindSettings() {
+        val settings = credsStore.loadSettings()
+        bindingSettings = true
+        try {
+            tlsSwitch.isChecked = settings.tlsEnabled
+            autoStartSwitch.isChecked = settings.gatewayEnabled
+            logBodiesSwitch.isChecked = settings.logBodies
+            importHistorySwitch.isChecked = settings.importHistory
+            darkThemeSwitch.isChecked = isDarkTheme
+            if (!portEdit.hasFocus()) portEdit.setText(settings.port.toString())
+        } finally {
+            bindingSettings = false
+        }
+    }
+
     private fun refreshCredentials() {
         try {
             val c = credsStore.loadCredentials()
-            val pw = if (passwordVisible) c.password else "•".repeat(minOf(c.password.length, 24))
-            val warning = credsStore.lastError?.let { "\n\n⚠ $it" } ?: ""
-            credentialsText.text = "Username: ${c.username}\nPassword: $pw\nToken:    ${c.token}$warning"
+            userValue.text = c.username
+            passValue.text = if (passwordVisible) c.password else "•".repeat(16)
+            tokenValue.text = c.token
+            showPassButton.text = if (passwordVisible) "Hide password" else "Show password"
+            val err = credsStore.lastError
+            if (err.isNullOrEmpty()) {
+                credentialWarningText.visibility = View.GONE
+            } else {
+                credentialWarningText.text = err
+                credentialWarningText.visibility = View.VISIBLE
+            }
         } catch (t: Throwable) {
-            credentialsText.text = "Credentials unavailable: ${t.javaClass.simpleName}: ${t.message}"
+            credentialWarningText.text = "Credentials unavailable: ${t.javaClass.simpleName}: ${t.message}"
+            credentialWarningText.visibility = View.VISIBLE
         }
     }
 
@@ -353,50 +711,77 @@ class MainActivity : Activity() {
         } catch (t: Throwable) {
             android.util.Log.e("MainActivity", "interface enumeration failed", t)
             interfacesContainer.removeAllViews()
-            interfacesContainer.addView(bodyText(
-                "Could not read network interfaces: ${t.javaClass.simpleName}: ${t.message}"
-            ))
+            interfacesContainer.addView(label(
+                "Could not read network interfaces: ${t.javaClass.simpleName}: ${t.message}",
+                13f, false, palette.danger
+            ).apply { setPadding(0, dp(8), 0, 0) })
             return
         }
         currentIfaces = ifaces
         interfacesContainer.removeAllViews()
-        if (currentIfaces.isEmpty()) {
-            interfacesContainer.addView(bodyText("No network interfaces found (is Wi-Fi on?)"))
+        if (ifaces.isEmpty()) {
+            interfacesContainer.addView(label(
+                "No network interfaces found (is Wi-Fi on?)", 13f, false, palette.muted
+            ).apply { setPadding(0, dp(8), 0, 0) })
             return
         }
-        for (iface in currentIfaces) {
-            val block = LinearLayout(this).apply {
-                orientation = LinearLayout.VERTICAL
-                setPadding(0, dp(10), 0, dp(10))
-            }
-            val publicOnly = iface.addresses.none { NetworkInfoProvider.isPrivateOrLocal(it) } &&
-                iface.kind != "loopback"
-            val badge = buildString {
-                append(iface.name)
-                append(" · ").append(iface.kind)
-                if (iface.isVpn) append(" · VPN")
-                if (!iface.isActive) append(" · inactive")
-                if (publicOnly) append(" · ⚠ public address")
-            }
-            block.addView(label(badge, 14f, true))
-            block.addView(monoText(iface.addresses.joinToString("\n")))
-            if (publicOnly) {
-                block.addView(label(
-                    "Only public IP addresses — enabling the API here exposes it " +
-                        "to the internet. Leave off unless you understand the risk.",
-                    12f, false, Color.RED))
-            }
-            val apiSwitch = switchRow("API access", iface.apiEnabled) { checked ->
-                onIfaceToggled(iface.name, api = checked, discovery = null)
-            }
-            val discSwitch = switchRow("Discovery (mDNS + UDP)", iface.discoveryEnabled) { checked ->
-                onIfaceToggled(iface.name, api = null, discovery = checked)
-            }
-            block.addView(apiSwitch)
-            block.addView(discSwitch)
-            interfacesContainer.addView(block)
-            interfacesContainer.addView(separator())
+        ifaces.forEachIndexed { index, iface ->
+            interfacesContainer.addView(buildIfaceBlock(iface))
+            if (index < ifaces.lastIndex) interfacesContainer.addView(divider())
         }
+    }
+
+    private fun buildIfaceBlock(iface: NetworkInfoProvider.Iface): View {
+        val block = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        block.setPadding(0, dp(10), 0, dp(6))
+
+        val titleRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        titleRow.addView(label(iface.name, 14f, true, palette.text))
+        val tag = buildString {
+            append(kindLabel(iface.kind))
+            if (iface.isVpn && iface.kind != "vpn") append(" · VPN")
+            if (!iface.isActive) append(" · inactive")
+        }
+        titleRow.addView(label(tag, 11.5f, false, palette.muted).apply {
+            setPadding(dp(8), 0, 0, 0)
+        })
+        block.addView(titleRow)
+
+        block.addView(monoLabel(iface.addresses.joinToString("\n"), 12f, palette.muted).apply {
+            setPadding(0, dp(3), 0, dp(2))
+        })
+
+        val publicOnly = iface.kind != "loopback" &&
+            iface.addresses.none { NetworkInfoProvider.isPrivateOrLocal(it) }
+        if (publicOnly) {
+            block.addView(label(
+                "Public IP — enabling the API exposes it to the internet.",
+                12f, false, palette.danger
+            ).apply { setPadding(0, dp(2), 0, dp(2)) })
+        }
+
+        val toggles = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        toggles.setPadding(0, dp(6), 0, 0)
+        toggles.addView(
+            compactSwitch("API access", iface.apiEnabled) { checked ->
+                onIfaceToggled(iface.name, api = checked, discovery = null)
+            },
+            LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        )
+        toggles.addView(
+            compactSwitch("Discovery", iface.discoveryEnabled) { checked ->
+                onIfaceToggled(iface.name, api = null, discovery = checked)
+            },
+            LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        )
+        block.addView(toggles)
+        return block
     }
 
     private fun onIfaceToggled(name: String, api: Boolean?, discovery: Boolean?) {
@@ -416,85 +801,98 @@ class MainActivity : Activity() {
         currentIfaces = updated
         if (NativeBridge.isRunning()) {
             NativeBridge.setInterfaces(NetworkInfoProvider.toJsonArray(updated))
-            toast("Interface updated — listeners rebound")
-            refreshStatus()
+            toast("Interface updated")
+            guard("status") { refreshStatus() }
         }
     }
 
     private fun refreshStatus() {
         val running = NativeBridge.isRunning()
-        startStopButton.text = if (running) "Stop gateway" else "Start gateway"
+        if (lastRunning != running) {
+            lastRunning = running
+            if (running) {
+                serverDot.background = circle(palette.primary)
+                statusTitle.text = "Running"
+                applyDangerOutlineStyle(startStopButton)
+                startStopButton.text = "Stop Gateway"
+            } else {
+                serverDot.background = circle(palette.muted)
+                statusTitle.text = "Stopped"
+                applyPrimaryStyle(startStopButton)
+                startStopButton.text = "Start Gateway"
+            }
+        }
+
         if (!running) {
-            val coreError = if (!NativeBridge.libraryLoaded) {
-                "\n⚠ ${NativeBridge.loadError ?: "Native core unavailable"}"
-            } else ""
-            statusText.text = "Server: stopped\nCore version: ${NativeBridge.version()}$coreError\n" +
-                "Press Start to begin listening. SMS received while stopped is " +
-                "queued by Android and imported on start."
-            listenersText.text = ""
-            transparencyText.text = "(start the gateway to see live diagnostics)"
-            logText.text = "(no log — service not running)"
+            val err = if (!NativeBridge.libraryLoaded) {
+                NativeBridge.loadError ?: "Native core unavailable"
+            } else null
+            if (err != null) {
+                nativeErrorText.text = err
+                nativeErrorText.visibility = View.VISIBLE
+            } else {
+                nativeErrorText.visibility = View.GONE
+            }
+            statusDetail.text = "Not listening"
+            statusDetail.setTextColor(palette.muted)
+            lastListeners = emptyList()
+            urlValue.text = "—"
+            urlValue.setTextColor(palette.muted)
+            diagnosticsText.text = "Start the gateway to see diagnostics."
+            logText.text = "No log yet — the gateway is stopped."
             return
         }
+
+        nativeErrorText.visibility = View.GONE
         try {
             val st = JSONObject(NativeBridge.statusJson())
             val counts = st.optJSONObject("counts")
-            val listeners = st.optJSONArray("listeners")
-            val listenerLines = if (listeners != null) {
-                (0 until listeners.length()).joinToString("\n") { listeners.optString(it) }
-            } else ""
-            val lastRx = st.optLong("last_received_sms_ms", 0)
-            statusText.text = buildString {
-                append("Server: running · uptime ${formatDuration(st.optLong("uptime_sec", 0))}\n")
-                append("Scheme: ${st.optString("scheme")} · auth: " +
-                    (if (st.optBoolean("auth_configured")) "configured" else "⚠ NOT configured") + "\n")
-                append("Messages: ${counts?.optInt("inbound", 0) ?: 0} in · " +
-                    "${counts?.optInt("outbound", 0) ?: 0} out · " +
-                    "${counts?.optInt("queued", 0) ?: 0} queued\n")
-                append("Last SMS: ${formatTs(lastRx)}\n")
-                append("Last API request: ${formatTs(st.optLong("last_api_request_ms", 0))}\n")
-                append("Last network change: ${formatTs(st.optLong("last_network_change_ms", 0))}")
-            }
-            listenersText.text = if (listenerLines.isEmpty()) {
-                "⚠ No listeners — enable API access on an interface above."
+            val arr = st.optJSONArray("listeners")
+            val listeners = mutableListOf<String>()
+            if (arr != null) for (i in 0 until arr.length()) listeners.add(arr.optString(i))
+            lastListeners = listeners
+            if (listeners.isEmpty()) {
+                urlValue.text = "No listeners"
+                urlValue.setTextColor(palette.danger)
+                statusDetail.text = "No listeners — enable API access in Settings → Network"
+                statusDetail.setTextColor(palette.danger)
             } else {
-                "Base URLs (give these to your clients):\n$listenerLines"
+                urlValue.text = listeners.joinToString("\n")
+                urlValue.setTextColor(palette.text)
+                val up = formatDuration(st.optLong("uptime_sec", 0))
+                val inbound = counts?.optInt("inbound", 0) ?: 0
+                val outbound = counts?.optInt("outbound", 0) ?: 0
+                val queued = counts?.optInt("queued", 0) ?: 0
+                statusDetail.text = "Uptime $up · $inbound in · $outbound out · $queued queued"
+                statusDetail.setTextColor(palette.muted)
             }
             val auth = st.optJSONObject("auth")
             val fp = st.optString("tls_fingerprint_sha256")
-            transparencyText.text = buildString {
-                append("Offline mode: ON (all processing is on-device)\n")
-                append("Listeners: ${listeners?.length() ?: 0}\n")
-                if (fp.isNotEmpty() && fp != "null") append("TLS SHA-256: $fp\n")
+            diagnosticsText.text = buildString {
+                append("Listeners: ${listeners.size}\n")
                 append("API requests: ${st.optLong("api_requests_total", 0)}\n")
-                append("Auth successes: ${auth?.optLong("successes", 0) ?: 0} · " +
-                    "failures: ${auth?.optLong("failures", 0) ?: 0}\n")
-                append("Last auth attempt: ${formatTs(st.optLong("last_auth_attempt_ms", 0))}\n")
-                val recent = st.optJSONArray("recent_events")
-                if (recent != null && recent.length() > 0) {
-                    append("\nRecent events:\n")
-                    for (i in 0 until recent.length()) {
-                        val e = recent.optJSONObject(i) ?: continue
-                        append("• ${formatTs(e.optLong("ts_ms", 0))} " +
-                            "[${e.optString("type")}] ${e.optString("detail")}\n")
-                    }
-                }
+                append("Auth: ${auth?.optLong("successes", 0) ?: 0} ok · " +
+                    "${auth?.optLong("failures", 0) ?: 0} failed\n")
+                append("Last SMS: ${formatTs(st.optLong("last_received_sms_ms", 0))}\n")
+                append("Last API request: ${formatTs(st.optLong("last_api_request_ms", 0))}")
+                if (fp.isNotEmpty() && fp != "null") append("\nTLS SHA-256: $fp")
             }
-            refreshLog()
         } catch (t: Throwable) {
-            statusText.text = "Server: running (status unavailable: ${t.javaClass.simpleName}: ${t.message})"
+            statusDetail.text = "Status unavailable: ${t.javaClass.simpleName}: ${t.message}"
+            statusDetail.setTextColor(palette.danger)
+            diagnosticsText.text = "Diagnostics unavailable."
         }
-        refreshSims()
+        refreshLog()
     }
 
     private fun refreshSims() {
         try {
             val sims = SimInfoProvider.collect(this)
             simsText.text = if (sims.isEmpty()) {
-                "No SIM info (grant Phone permission, or device has no readable subscription)."
+                "No SIM info yet — grant Phone permission or insert a SIM."
             } else {
                 sims.joinToString("\n") {
-                    "• Slot ${it.slot}: ${it.carrier.ifEmpty { "unknown carrier" }} (subscription ${it.subscriptionId})"
+                    "Slot ${it.slot} · ${it.carrier.ifEmpty { "Unknown carrier" }} · sub ${it.subscriptionId}"
                 }
             }
         } catch (t: Throwable) {
@@ -504,7 +902,7 @@ class MainActivity : Activity() {
 
     private fun refreshMessages() {
         if (!NativeBridge.isRunning()) {
-            messagesText.text = "(start the gateway to see messages)"
+            messagesText.text = "Start the gateway to see messages."
             return
         }
         try {
@@ -519,7 +917,7 @@ class MainActivity : Activity() {
                 val m = arr.optJSONObject(i) ?: continue
                 val dir = if (m.optString("direction") == "in") "←" else "→"
                 sb.append("$dir ${m.optString("peer")} · ${m.optString("status")} · " +
-                    "${formatTsSum(m.optLong("timestamp_ms", 0))}\n")
+                    "${formatTsShort(m.optLong("timestamp_ms", 0))}\n")
                 val body = m.optString("body")
                 sb.append("   ${body.take(120).replace("\n", " ")}\n")
             }
@@ -530,35 +928,39 @@ class MainActivity : Activity() {
     }
 
     private fun refreshLog() {
+        if (!NativeBridge.isRunning()) {
+            logText.text = "No log yet — the gateway is stopped."
+            return
+        }
         try {
-            val arr = org.json.JSONArray(NativeBridge.logTail(40))
+            val arr = JSONArray(NativeBridge.logTail(40))
             val sb = StringBuilder()
             for (i in 0 until arr.length()) {
-                sb.append(arr.optString(i)).append("\n")
+                val line = arr.optString(i)
+                if (line.isNotEmpty()) sb.append(line).append("\n")
             }
-            logText.text = if (sb.isEmpty()) "(no log lines yet)" else sb.toString().trim()
+            logText.text = if (sb.isEmpty()) "No log lines yet." else sb.toString().trim()
         } catch (_: Throwable) {
-            logText.text = "(log unavailable)"
+            logText.text = "Log unavailable."
         }
     }
 
     private fun refreshPermissionsAndBattery() {
-        fun granted(p: String) = try {
-            checkSelfPermission(p) == PackageManager.PERMISSION_GRANTED
+        fun granted(permission: String): Boolean = try {
+            checkSelfPermission(permission) == PackageManager.PERMISSION_GRANTED
         } catch (_: Throwable) {
             false
         }
-        val lines = listOf(
-            "RECEIVE_SMS" to android.Manifest.permission.RECEIVE_SMS,
-            "SEND_SMS" to android.Manifest.permission.SEND_SMS,
-            "READ_PHONE_STATE (SIM info)" to android.Manifest.permission.READ_PHONE_STATE,
-            "POST_NOTIFICATIONS" to android.Manifest.permission.POST_NOTIFICATIONS,
-        )
-        val sb = StringBuilder()
-        for ((labelName, perm) in lines) {
-            sb.append(if (granted(perm)) "✓ " else "✗ ").append(labelName).append("\n")
-        }
-        permText.text = sb.toString().trim()
+        val notificationsGranted = Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU ||
+            granted(Manifest.permission.POST_NOTIFICATIONS)
+        bindPerm("receive", granted(Manifest.permission.RECEIVE_SMS))
+        bindPerm("send", granted(Manifest.permission.SEND_SMS))
+        bindPerm("read", granted(Manifest.permission.READ_SMS))
+        bindPerm("phone", granted(Manifest.permission.READ_PHONE_STATE))
+        bindPerm("notifications", notificationsGranted)
+        val smsMissing = !granted(Manifest.permission.RECEIVE_SMS) ||
+            !granted(Manifest.permission.SEND_SMS)
+        permHintText.visibility = if (smsMissing) View.VISIBLE else View.GONE
 
         val ignoring = try {
             val pm = getSystemService(PowerManager::class.java)
@@ -566,28 +968,33 @@ class MainActivity : Activity() {
         } catch (_: Throwable) {
             false
         }
-        val manufacturer = (Build.MANUFACTURER ?: "").lowercase(Locale.US)
-        val extra = when {
-            manufacturer.contains("realme") || manufacturer.contains("oppo") ||
-                manufacturer.contains("oneplus") ->
-                "Realme/OPPO phones are aggressive: also enable “Allow background activity”, " +
-                    "disable “Battery saver” for this app, and lock it in Recents. " +
-                    "Then test with the screen off for a few minutes."
-            manufacturer.contains("xiaomi") || manufacturer.contains("redmi") ->
-                "Xiaomi: enable “Autostart” for this app in Security settings, and " +
-                    "set Battery saver to “No restrictions”."
-            manufacturer.contains("samsung") ->
-                "Samsung: exclude this app from “Sleeping apps” / put it in “Never sleeping apps”."
-            else ->
-                "If SMS stop arriving with the screen off, exempt this app from " +
-                    "battery optimization (button below) — some manufacturers " +
-                    "kill background apps aggressively. Android may still suspend " +
-                    "the service; delivery cannot be guaranteed against the OS."
+        batteryStatusText.text = if (ignoring) "Unrestricted" else "Optimized"
+        batteryStatusText.setTextColor(if (ignoring) palette.primary else palette.warn)
+        batteryExemptButton.visibility = if (ignoring) View.GONE else View.VISIBLE
+        if (ignoring) {
+            batteryHintText.visibility = View.GONE
+        } else {
+            val manufacturer = (Build.MANUFACTURER ?: "").lowercase(Locale.US)
+            val extra = when {
+                manufacturer.contains("realme") || manufacturer.contains("oppo") ||
+                    manufacturer.contains("oneplus") ->
+                    " Also allow background activity in App info."
+                manufacturer.contains("xiaomi") || manufacturer.contains("redmi") ->
+                    " Also enable Autostart in App info."
+                manufacturer.contains("samsung") ->
+                    " Also add this app to Never sleeping apps."
+                else -> ""
+            }
+            batteryHintText.text = "Exempt so SMS keep arriving with the screen off.$extra"
+            batteryHintText.visibility = View.VISIBLE
         }
-        batteryText.text = buildString {
-            append(if (ignoring) "Battery optimization: exempt ✓\n" else "Battery optimization: NOT exempt\n")
-            append(extra)
-        }
+        refreshSims()
+    }
+
+    private fun bindPerm(key: String, ok: Boolean) {
+        val tv = permStatusViews[key] ?: return
+        tv.text = if (ok) "Granted" else "Missing"
+        tv.setTextColor(if (ok) palette.primary else palette.danger)
     }
 
     // ------------------------------------------------------------ actions
@@ -602,12 +1009,12 @@ class MainActivity : Activity() {
             toast("Gateway stopped")
         } else {
             val missing = listOf(
-                android.Manifest.permission.RECEIVE_SMS,
-                android.Manifest.permission.SEND_SMS,
+                Manifest.permission.RECEIVE_SMS,
+                Manifest.permission.SEND_SMS,
             ).filter { checkSelfPermission(it) != PackageManager.PERMISSION_GRANTED }
             if (missing.isNotEmpty()) {
                 requestNeededPermissions()
-                toast("Grant SMS permissions first, then press Start")
+                toast("Grant SMS permissions first, then press Start Gateway")
                 return
             }
             try {
@@ -615,16 +1022,38 @@ class MainActivity : Activity() {
                 toast("Gateway starting…")
             } catch (e: Exception) {
                 toast("Start failed: ${e.message}")
+                return
             }
         }
-        handler.postDelayed({ refreshAll() }, 600)
+        lastRunning = null
+        handler.postDelayed({
+            try {
+                if (uiReady) refreshAll()
+            } catch (t: Throwable) {
+                android.util.Log.e("MainActivity", "post-action refresh failed", t)
+            }
+        }, 600)
+    }
+
+    private fun togglePassword() {
+        passwordVisible = !passwordVisible
+        guard("credentials") { refreshCredentials() }
     }
 
     private fun copyCredentials() {
         try {
             val c = credsStore.loadCredentials()
-            val text = "SMS Gateway\nURL: (see app → Server → Base URLs)\n" +
-                "Username: ${c.username}\nPassword: ${c.password}\nToken: ${c.token}"
+            val text = buildString {
+                append("SMS Gateway\n")
+                if (lastListeners.isNotEmpty()) {
+                    lastListeners.forEach { append("URL: ").append(it).append("\n") }
+                } else {
+                    append("URL: (start the gateway first)\n")
+                }
+                append("Username: ${c.username}\n")
+                append("Password: ${c.password}\n")
+                append("Token: ${c.token}")
+            }
             val cm = getSystemService(ClipboardManager::class.java)
             cm.setPrimaryClip(ClipData.newPlainText("smsgateway-credentials", text))
             toast("Credentials copied")
@@ -633,11 +1062,44 @@ class MainActivity : Activity() {
         }
     }
 
+    private fun applyPort() {
+        val p = portEdit.text.toString().toIntOrNull()
+        if (p == null || p !in 1024..65535) {
+            toast("Port must be 1024–65535")
+            return
+        }
+        credsStore.updateSettings { it.copy(port = p) }
+        if (NativeBridge.isRunning()) NativeBridge.updateRuntimeOptions(p, null)
+        toast("Port set to $p" + if (NativeBridge.isRunning()) "" else " (applies on start)")
+        guard("status") { refreshStatus() }
+    }
+
+    private fun confirmRegenerate() {
+        AlertDialog.Builder(this)
+            .setTitle("Regenerate credentials?")
+            .setMessage("Existing clients will stop working until you update them with the new credentials.")
+            .setNegativeButton("Cancel", null)
+            .setPositiveButton("Regenerate") { _, _ ->
+                try {
+                    val fresh = credsStore.regenerateCredentials()
+                    if (NativeBridge.isRunning()) {
+                        NativeBridge.updateCredentials(fresh.username, fresh.password, fresh.token)
+                    }
+                    passwordVisible = false
+                    guard("credentials") { refreshCredentials() }
+                    toast("New credentials generated — old ones stop working immediately")
+                } catch (t: Throwable) {
+                    toast("Failed: ${t.message}")
+                }
+            }
+            .show()
+    }
+
     private fun requestNeededPermissions() {
         val needed = neededPermissions()
         if (needed.isEmpty()) {
             toast("All permissions granted")
-            refreshPermissionsAndBattery()
+            guard("permissions") { refreshPermissionsAndBattery() }
             return
         }
         requestPermissions(needed.toTypedArray(), REQ_PERMISSIONS)
@@ -646,11 +1108,12 @@ class MainActivity : Activity() {
     private fun neededPermissions(): List<String> {
         val out = mutableListOf<String>()
         val all = mutableListOf(
-            android.Manifest.permission.RECEIVE_SMS,
-            android.Manifest.permission.SEND_SMS,
-            android.Manifest.permission.READ_PHONE_STATE,
+            Manifest.permission.RECEIVE_SMS,
+            Manifest.permission.SEND_SMS,
+            Manifest.permission.READ_SMS,
+            Manifest.permission.READ_PHONE_STATE,
         )
-        if (Build.VERSION.SDK_INT >= 33) all.add(android.Manifest.permission.POST_NOTIFICATIONS)
+        if (Build.VERSION.SDK_INT >= 33) all.add(Manifest.permission.POST_NOTIFICATIONS)
         for (p in all) {
             if (checkSelfPermission(p) != PackageManager.PERMISSION_GRANTED) out.add(p)
         }
@@ -662,7 +1125,7 @@ class MainActivity : Activity() {
         if (requestCode == REQ_PERMISSIONS && uiReady) {
             guard("permissions") { refreshPermissionsAndBattery() }
             guard("interfaces") { refreshInterfaces() }
-            guard("sims") { refreshSims() }
+            guard("status") { refreshStatus() }
             val denied = permissions.filterIndexed { i, _ ->
                 grantResults.getOrElse(i) { PackageManager.PERMISSION_DENIED } != PackageManager.PERMISSION_GRANTED
             }
@@ -691,71 +1154,230 @@ class MainActivity : Activity() {
         }
     }
 
-    // ------------------------------------------------------------ helpers
+    // ------------------------------------------------------------ layout helpers
+
+    private fun column(): LinearLayout = LinearLayout(this).apply {
+        orientation = LinearLayout.VERTICAL
+        setPadding(dp(16), dp(4), dp(16), dp(28))
+    }
+
+    private fun wrapScroll(inner: LinearLayout): ScrollView = ScrollView(this).apply {
+        isFillViewport = true
+        setBackgroundColor(palette.bg)
+        clipToPadding = false
+        addView(inner)
+    }
+
+    private fun newCard(): LinearLayout = LinearLayout(this).apply {
+        orientation = LinearLayout.VERTICAL
+        background = rounded(
+            palette.surface, 14,
+            if (isDarkTheme) 1 else 0, palette.divider
+        )
+        setPadding(dp(16), dp(14), dp(16), dp(14))
+        if (!isDarkTheme) elevation = dp(1).toFloat()
+    }
+
+    private fun addCardTitle(card: LinearLayout, title: String) {
+        card.addView(label(title, 15f, true, palette.text))
+    }
+
+    private fun cardLayoutParams(topDp: Int = 12): LinearLayout.LayoutParams =
+        LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
+        ).apply { topMargin = dp(topDp) }
+
+    private fun addDivider(parent: LinearLayout) {
+        parent.addView(divider())
+    }
+
+    private fun divider(): View = View(this).apply {
+        setBackgroundColor(palette.divider)
+        layoutParams = LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, 1
+        )
+    }
+
+    private fun addKeyValue(parent: LinearLayout, key: String, value: String): TextView {
+        val row = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(0, dp(6), 0, dp(6))
+        }
+        row.addView(label(key, 12.5f, false, palette.muted),
+            LinearLayout.LayoutParams(dp(78), LinearLayout.LayoutParams.WRAP_CONTENT))
+        val valueView = TextView(this).apply {
+            text = value
+            textSize = 13f
+            typeface = Typeface.MONOSPACE
+            setTextColor(palette.text)
+            setTextIsSelectable(true)
+            setLineSpacing(dp(2).toFloat(), 1f)
+        }
+        row.addView(valueView, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+        parent.addView(row)
+        return valueView
+    }
+
+    private fun addSwitchRow(
+        parent: LinearLayout,
+        title: String,
+        subtitle: String?,
+        initial: Boolean,
+        onChange: (Boolean) -> Unit,
+    ): Switch {
+        val row = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, dp(9), 0, dp(9))
+        }
+        val texts = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        texts.addView(label(title, 14f, false, palette.text))
+        if (subtitle != null) texts.addView(label(subtitle, 11.5f, false, palette.muted))
+        row.addView(texts, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+        val sw = Switch(this).apply {
+            setShowText(false)
+            styleSwitch(this)
+            isChecked = initial
+            setOnCheckedChangeListener { _, checked ->
+                if (!bindingSettings) onChange(checked)
+            }
+        }
+        row.addView(sw)
+        parent.addView(row)
+        return sw
+    }
+
+    private fun compactSwitch(labelText: String, initial: Boolean, onChange: (Boolean) -> Unit): View {
+        val row = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        row.addView(label(labelText, 12.5f, false, palette.text),
+            LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+        row.addView(Switch(this).apply {
+            setShowText(false)
+            styleSwitch(this)
+            isChecked = initial
+            setOnCheckedChangeListener { _, checked -> onChange(checked) }
+        })
+        return row
+    }
+
+    /** Explicit track/thumb colors so switches look right on every OEM skin. */
+    private fun styleSwitch(sw: Switch) {
+        val on = palette.primary
+        val trackOn = Color.argb(
+            if (isDarkTheme) 135 else 110,
+            Color.red(on), Color.green(on), Color.blue(on)
+        )
+        sw.thumbTintList = ColorStateList(
+            arrayOf(intArrayOf(android.R.attr.state_checked), intArrayOf()),
+            intArrayOf(on, palette.switchThumbOff)
+        )
+        sw.trackTintList = ColorStateList(
+            arrayOf(intArrayOf(android.R.attr.state_checked), intArrayOf()),
+            intArrayOf(trackOn, palette.switchTrackOff)
+        )
+    }
+
+    private fun applyPrimaryStyle(button: Button) {
+        button.setTextColor(palette.onPrimary)
+        button.background = ripple(rounded(palette.primary, 10), palette.rippleOnPrimary)
+        button.setPadding(dp(16), 0, dp(16), 0)
+    }
+
+    private fun applyDangerOutlineStyle(button: Button) {
+        button.setTextColor(palette.danger)
+        button.background = ripple(rounded(palette.surface, 10, 1, palette.danger), palette.rippleDanger)
+        button.setPadding(dp(16), 0, dp(16), 0)
+    }
+
+    private fun outlineButton(text: String, danger: Boolean = false, onClick: () -> Unit): Button =
+        Button(this).apply {
+            this.text = text
+            isAllCaps = false
+            textSize = 13.5f
+            typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+            gravity = Gravity.CENTER
+            setTextColor(if (danger) palette.danger else palette.primary)
+            background = ripple(
+                rounded(palette.surface, 10, 1, if (danger) palette.danger else palette.stroke),
+                if (danger) palette.rippleDanger else palette.rippleAccent
+            )
+            stateListAnimator = null
+            minWidth = 0
+            minimumWidth = 0
+            minHeight = 0
+            minimumHeight = 0
+            includeFontPadding = false
+            setPadding(dp(12), 0, dp(12), 0)
+            setOnClickListener { onClick() }
+        }
+
+    private fun label(
+        text: String,
+        sizeSp: Float,
+        bold: Boolean,
+        color: Int,
+    ): TextView = TextView(this).apply {
+        this.text = text
+        textSize = sizeSp
+        setTextColor(color)
+        if (bold) setTypeface(typeface, Typeface.BOLD)
+    }
+
+    private fun monoLabel(
+        text: String,
+        sizeSp: Float,
+        color: Int,
+        selectable: Boolean = false,
+    ): TextView = TextView(this).apply {
+        this.text = text
+        textSize = sizeSp
+        typeface = Typeface.MONOSPACE
+        setTextColor(color)
+        setTextIsSelectable(selectable)
+    }
+
+    private fun kindLabel(kind: String): String = when (kind) {
+        "wifi" -> "Wi-Fi"
+        "ethernet" -> "Ethernet"
+        "cellular" -> "Cellular"
+        "vpn" -> "VPN"
+        "loopback" -> "Loopback"
+        else -> kind.replaceFirstChar { it.uppercase(Locale.US) }
+    }
+
+    private fun rounded(fill: Int, radiusDp: Int, strokeDp: Int = 0, strokeColor: Int = 0): GradientDrawable =
+        GradientDrawable().apply {
+            shape = GradientDrawable.RECTANGLE
+            cornerRadius = dp(radiusDp).toFloat()
+            setColor(fill)
+            if (strokeDp > 0) setStroke(dp(strokeDp), strokeColor)
+        }
+
+    private fun circle(color: Int): GradientDrawable = GradientDrawable().apply {
+        shape = GradientDrawable.OVAL
+        setColor(color)
+    }
+
+    private fun ripple(content: GradientDrawable, rippleColor: Int): RippleDrawable =
+        RippleDrawable(ColorStateList.valueOf(rippleColor), content, null)
 
     private fun dp(v: Int): Int = TypedValue.applyDimension(
         TypedValue.COMPLEX_UNIT_DIP, v.toFloat(), resources.displayMetrics
     ).toInt()
-
-    private fun sectionTitle(text: String): TextView = label(text, 17f, true).apply {
-        setPadding(0, dp(18), 0, dp(6))
-    }
-
-    private fun label(text: String, sizeSp: Float, bold: Boolean, color: Int = Color.BLACK): TextView =
-        TextView(this).apply {
-            this.text = text
-            textSize = sizeSp
-            setTextColor(color)
-            if (bold) setTypeface(typeface, Typeface.BOLD)
-        }
-
-    private fun bodyText(text: String): TextView = label(text, 13.5f, false)
-
-    private fun monoText(text: String): TextView = TextView(this).apply {
-        this.text = text
-        textSize = 12f
-        typeface = Typeface.MONOSPACE
-        setTextColor(Color.DKGRAY)
-        setTextIsSelectable(true)
-    }
-
-    private fun spacer(): View = View(this).apply {
-        layoutParams = LinearLayout.LayoutParams(1, dp(10))
-    }
-
-    private fun separator(): View = View(this).apply {
-        setBackgroundColor(Color.LTGRAY)
-        layoutParams = LinearLayout.LayoutParams(
-            LinearLayout.LayoutParams.MATCH_PARENT, 1
-        ).apply { topMargin = dp(4); bottomMargin = dp(4) }
-    }
-
-    private fun smallButton(text: String, onClick: (Button) -> Unit): Button = Button(this).apply {
-        this.text = text
-        setOnClickListener { onClick(this) }
-    }
-
-    private fun switchRow(
-        text: String,
-        initial: Boolean?,
-        onChange: (Boolean) -> Unit,
-    ): Switch = Switch(this).apply {
-        this.text = text
-        textSize = 14f
-        if (initial != null) isChecked = initial
-        setOnCheckedChangeListener { _, checked -> onChange(checked) }
-    }
 
     private fun toast(msg: String?) {
         if (!msg.isNullOrEmpty()) Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
     }
 
     private val tsFormat = SimpleDateFormat("MM-dd HH:mm:ss", Locale.US)
-    private val tsFullFormat = SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.US)
+    private val tsShortFormat = SimpleDateFormat("MM-dd HH:mm", Locale.US)
 
     private fun formatTs(ms: Long): String = if (ms <= 0) "never" else tsFormat.format(Date(ms))
 
-    private fun formatTsSum(ms: Long): String = if (ms <= 0) "?" else tsFullFormat.format(Date(ms))
+    private fun formatTsShort(ms: Long): String = if (ms <= 0) "?" else tsShortFormat.format(Date(ms))
 
     private fun formatDuration(sec: Long): String = when {
         sec < 60 -> "${sec}s"
@@ -763,7 +1385,82 @@ class MainActivity : Activity() {
         else -> "${sec / 3600}h ${(sec % 3600) / 60}m"
     }
 
+    // ------------------------------------------------------------ palette
+
+    private data class Palette(
+        val isDark: Boolean,
+        val bg: Int,
+        val surface: Int,
+        val input: Int,
+        val appBar: Int,
+        val navBg: Int,
+        val onAppBar: Int,
+        val appBarMuted: Int,
+        val primary: Int,
+        val onPrimary: Int,
+        val text: Int,
+        val muted: Int,
+        val stroke: Int,
+        val divider: Int,
+        val danger: Int,
+        val warn: Int,
+        val switchThumbOff: Int,
+        val switchTrackOff: Int,
+        val rippleOnPrimary: Int,
+        val rippleAccent: Int,
+        val rippleDanger: Int,
+    )
+
     companion object {
         private const val REQ_PERMISSIONS = 42
+        private const val KEY_TAB = "tab"
+
+        private val DARK = Palette(
+            isDark = true,
+            bg = 0xFF0E1311.toInt(),
+            surface = 0xFF18201C.toInt(),
+            input = 0xFF111814.toInt(),
+            appBar = 0xFF111814.toInt(),
+            navBg = 0xFF141C18.toInt(),
+            onAppBar = 0xFFF2F6F3.toInt(),
+            appBarMuted = 0xFF9EB0A6.toInt(),
+            primary = 0xFF6ED68A.toInt(),
+            onPrimary = 0xFF06210D.toInt(),
+            text = 0xFFE6ECE8.toInt(),
+            muted = 0xFF93A39B.toInt(),
+            stroke = 0xFF33413A.toInt(),
+            divider = 0xFF263029.toInt(),
+            danger = 0xFFF07474.toInt(),
+            warn = 0xFFE6A85C.toInt(),
+            switchThumbOff = 0xFF8C9A93.toInt(),
+            switchTrackOff = 0xFF2C3832.toInt(),
+            rippleOnPrimary = 0x3306210D,
+            rippleAccent = 0x336ED68A,
+            rippleDanger = 0x33F07474,
+        )
+
+        private val LIGHT = Palette(
+            isDark = false,
+            bg = 0xFFF4F6F8.toInt(),
+            surface = 0xFFFFFFFF.toInt(),
+            input = 0xFFFFFFFF.toInt(),
+            appBar = 0xFF1B5E20.toInt(),
+            navBg = 0xFFFFFFFF.toInt(),
+            onAppBar = 0xFFFFFFFF.toInt(),
+            appBarMuted = 0xFFC3DFC7.toInt(),
+            primary = 0xFF1B5E20.toInt(),
+            onPrimary = 0xFFFFFFFF.toInt(),
+            text = 0xFF1F2933.toInt(),
+            muted = 0xFF6B7280.toInt(),
+            stroke = 0xFFD5DBE1.toInt(),
+            divider = 0xFFECEFF1.toInt(),
+            danger = 0xFFC62828.toInt(),
+            warn = 0xFFB45309.toInt(),
+            switchThumbOff = 0xFF8A94A0.toInt(),
+            switchTrackOff = 0xFFCFD8DD.toInt(),
+            rippleOnPrimary = 0x40FFFFFF,
+            rippleAccent = 0x221B5E20,
+            rippleDanger = 0x22C62828,
+        )
     }
 }

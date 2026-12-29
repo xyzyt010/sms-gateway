@@ -1,9 +1,34 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <style name="AppTheme" parent="@android:style/Theme.Material.Light.NoActionBar">
+    <!-- Default: dark theme. Light theme is AppTheme.Light (Settings > Appearance). -->
+    <style name="AppTheme" parent="@android:style/Theme.Material.NoActionBar">
+        <item name="android:colorPrimary">#6ED68A</item>
+        <item name="android:colorPrimaryDark">#111814</item>
+        <item name="android:colorAccent">#6ED68A</item>
+        <item name="android:colorControlActivated">#6ED68A</item>
+        <item name="android:colorControlNormal">#93A39B</item>
+        <item name="android:colorControlHighlight">#336ED68A</item>
+        <item name="android:windowBackground">#0E1311</item>
+        <item name="android:statusBarColor">#111814</item>
+        <item name="android:navigationBarColor">#0B100E</item>
+        <item name="android:windowLightStatusBar">false</item>
+        <item name="android:textColorPrimary">#E6ECE8</item>
+        <item name="android:textColorSecondary">#93A39B</item>
+        <item name="android:textColorHint">#93A39B</item>
+    </style>
+
+    <style name="AppTheme.Light" parent="@android:style/Theme.Material.Light.NoActionBar">
+        <item name="android:colorPrimary">#1B5E20</item>
+        <item name="android:colorPrimaryDark">#124116</item>
+        <item name="android:colorAccent">#1B5E20</item>
+        <item name="android:colorControlActivated">#1B5E20</item>
+        <item name="android:colorControlNormal">#6B7280</item>
+        <item name="android:colorControlHighlight">#331B5E20</item>
+        <item name="android:windowBackground">#F4F6F8</item>
         <item name="android:statusBarColor">#1B5E20</item>
         <item name="android:navigationBarColor">#1B5E20</item>
         <item name="android:windowLightStatusBar">false</item>
     </style>
+
     <color name="ic_launcher_background">#1B5E20</color>
 </resources>

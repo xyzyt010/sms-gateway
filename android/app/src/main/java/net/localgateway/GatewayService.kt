@@ -186,13 +186,19 @@ class GatewayService : Service() {
         pollerRunning = true
         pollerThread = Thread({
             Log.i(TAG, "outbound poller started")
+            var tick = 0
             while (pollerRunning) {
                 try {
                     drainPendingInbound()
+                    // Backfill SMS from the phone inbox that arrived while the
+                    // gateway was off. Runs at start and every ~15 s so a
+                    // READ_SMS permission granted later also takes effect.
+                    if (tick % 30 == 0) syncInboxHistory()
                     pollOutboundOnce()
                 } catch (e: Exception) {
                     Log.w(TAG, "poller error: ${e.message}")
                 }
+                tick++
                 try {
                     Thread.sleep(500)
                 } catch (_: InterruptedException) {
@@ -210,6 +216,23 @@ class GatewayService : Service() {
         for (smsJson in pending) {
             val id = NativeBridge.onSmsReceived(smsJson)
             Log.i(TAG, "drained pending inbound SMS -> $id")
+        }
+    }
+
+    private fun syncInboxHistory() {
+        try {
+            val settings = credsStore.loadSettings()
+            if (!settings.importHistory) return
+            val rows = SmsInboxImporter.readNew(this)
+            if (rows.isEmpty()) return
+            acquireWakeLockBriefly()
+            for (smsJson in rows) {
+                val id = NativeBridge.onSmsReceived(smsJson)
+                Log.i(TAG, "inbox backfill -> $id")
+            }
+            Log.i(TAG, "inbox history sync processed ${rows.size} message(s)")
+        } catch (e: Exception) {
+            Log.w(TAG, "inbox history sync failed: ${e.message}")
         }
     }
 

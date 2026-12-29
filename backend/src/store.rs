@@ -304,6 +304,13 @@ impl Store {
         self.messages.lock().unwrap().iter().find(|m| m.id == id).cloned()
     }
 
+    /// Lists messages newest-first by SMS timestamp (tie-break: creation
+    /// time). Sorting by `timestamp_ms` rather than insertion order keeps
+    /// backfilled history (messages imported from the phone inbox or drained
+    /// from the pending queue after the gateway was off) in its true
+    /// chronological position, so `offset`/`before` pagination can reach
+    /// older messages reliably.
+    #[allow(clippy::too_many_arguments)]
     pub fn list_messages(
         &self,
         limit: usize,
@@ -313,20 +320,26 @@ impl Store {
         status: Option<MessageStatus>,
         sim_slot: Option<i64>,
         since_ms: Option<i64>,
+        before_ms: Option<i64>,
     ) -> (Vec<Message>, usize) {
         let msgs = self.messages.lock().unwrap();
-        let filtered: Vec<Message> = msgs
+        let mut filtered: Vec<Message> = msgs
             .iter()
-            .rev()
             .filter(|m| {
                 sender.map(|s| m.peer.contains(s)).unwrap_or(true)
                     && direction.map(|d| m.direction == d).unwrap_or(true)
                     && status.map(|s| m.status == s).unwrap_or(true)
                     && sim_slot.map(|s| m.sim_slot == Some(s)).unwrap_or(true)
                     && since_ms.map(|t| m.timestamp_ms >= t).unwrap_or(true)
+                    && before_ms.map(|t| m.timestamp_ms < t).unwrap_or(true)
             })
             .cloned()
             .collect();
+        filtered.sort_by(|a, b| {
+            b.timestamp_ms
+                .cmp(&a.timestamp_ms)
+                .then_with(|| b.created_at_ms.cmp(&a.created_at_ms))
+        });
         let total = filtered.len();
         let page: Vec<Message> = filtered.into_iter().skip(offset).take(limit.max(1).min(1000)).collect();
         (page, total)

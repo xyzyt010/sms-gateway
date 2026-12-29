@@ -79,5 +79,15 @@ Never credentials, tokens, phone numbers, or SMS content.
 - The API has no per-client scoping: the single credential set is the whole
   trust boundary. Anyone with the password/token can read and send SMS.
   Rotate credentials if a client is lost.
-- Inbound multi-part (concatenated) SMS arrives as separate messages
-  (Android public APIs do not expose the reassembly reference count).
+- Inbound multi-part (concatenated) SMS is reassembled by grouping the parts
+  of one broadcast by sender + timestamp (Android's public API does not expose
+  the reassembly reference count). Outbound concatenation is handled by
+  `SmsManager`; delivery reports reflect the last part.
+- **SMS history import (`READ_SMS`, default on):** to return messages received
+  while the gateway was off or the phone was off, the service reads Android's
+  local `Telephony.Sms.Inbox` provider (newest 500 on first sync, then new
+  rows incrementally into the app-private message store) and sends them only
+  to the in-process Rust core. Already-captured SMS are deduplicated by
+  sender + body + timestamp. Disable *Settings → Messages → Import SMS
+  history* to stop importing; without `READ_SMS` the gateway still receives
+  and sends live SMS.

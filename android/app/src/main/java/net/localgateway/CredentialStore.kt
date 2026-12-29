@@ -62,6 +62,8 @@ class CredentialStore(context: Context) {
         /** Explicitly opt-in only: include SMS body previews in the audit log. */
         val logBodies: Boolean = false,
         val rateLimitPerMin: Int = 300,
+        /** Backfill older inbox SMS received while the gateway was not running. */
+        val importHistory: Boolean = true,
     )
 
     fun loadCredentials(): Credentials = synchronized(credentialLock) {
@@ -147,6 +149,7 @@ class CredentialStore(context: Context) {
             tlsEnabled = bool("tls_enabled", true),
             logBodies = bool("log_bodies", false),
             rateLimitPerMin = int("rate_limit_per_min", 300),
+            importHistory = bool("import_history", true),
         )
     }
 
@@ -161,6 +164,7 @@ class CredentialStore(context: Context) {
                 .putBoolean("tls_enabled", settings.tlsEnabled)
                 .putBoolean("log_bodies", settings.logBodies)
                 .putInt("rate_limit_per_min", settings.rateLimitPerMin)
+                .putBoolean("import_history", settings.importHistory)
                 .apply()
         } catch (t: Throwable) {
             Log.w(TAG, "could not save settings", t)

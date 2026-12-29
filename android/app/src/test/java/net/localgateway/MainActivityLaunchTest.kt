@@ -4,7 +4,10 @@ import android.os.Build
 import android.view.View
 import android.view.ViewGroup
 import android.widget.Button
+import android.widget.ScrollView
 import android.widget.TextView
+import org.json.JSONArray
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
@@ -13,8 +16,7 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
-import org.json.JSONArray
-import org.junit.Assert.assertEquals
+import org.robolectric.RuntimeEnvironment
 import org.robolectric.Shadows
 import org.robolectric.annotation.Config
 
@@ -28,7 +30,8 @@ import org.robolectric.annotation.Config
  *  - the AndroidKeyStore provider does not exist on the host JVM.
  *
  * Also asserts that first launch does NOT auto-prompt for permissions;
- * permissions are only requested when the user taps "Request permissions".
+ * permissions are only requested when the user taps "Grant permissions".
+ * Dark theme is the default.
  */
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [Build.VERSION_CODES.UPSIDE_DOWN_CAKE])
@@ -44,8 +47,18 @@ class MainActivityLaunchTest {
         return out
     }
 
+    private fun scrollContainer(v: View): View {
+        var cur: View? = v
+        while (cur != null && cur !is ScrollView) cur = cur.parent as? View
+        return cur ?: v
+    }
+
     @Test
     fun opensWithoutPermissionsAndWithoutAutomaticPermissionPrompt() {
+        assertTrue(
+            "Dark theme must be the default",
+            ThemePrefs.isDark(RuntimeEnvironment.getApplication())
+        )
         val controller = Robolectric.buildActivity(MainActivity::class.java).setup()
         val activity = controller.get()
         try {
@@ -55,23 +68,43 @@ class MainActivityLaunchTest {
             assertNotNull(content)
             val views = allViews(content)
             val texts = views.filterIsInstance<TextView>().map { it.text?.toString().orEmpty() }
-            assertTrue("title missing", texts.any { it.contains("SMS Gateway (Local)") })
-            assertTrue("server section missing", texts.any { it.contains("Server") })
-            assertTrue("credentials section missing", texts.any { it.contains("API credentials") })
-            assertTrue("permissions section missing", texts.any { it.contains("Permissions") })
+            assertTrue("title missing", texts.any { it.contains("SMS Gateway") })
+            // Gateway tab (main screen) content.
+            assertTrue("local server card missing", texts.any { it == "Local server" })
+            assertTrue("start button missing", texts.any { it == "Start Gateway" })
+            assertTrue("api access card missing", texts.any { it == "API access" })
+            // Settings sections exist but are on a separate tab.
+            assertTrue("server section missing", texts.any { it == "Server" })
+            assertTrue("permissions section missing", texts.any { it == "Permissions" })
+            assertTrue("dark theme toggle missing", texts.any { it == "Dark theme" })
+            assertTrue("import history toggle missing", texts.any { it == "Import SMS history" })
+
             // No permission dialog should have been triggered by simply opening.
             assertNull(
                 "App must not auto-request permissions on launch",
                 Shadows.shadowOf(activity).lastRequestedPermission
             )
-            // Tapping the button does request them (user-triggered only).
-            val requestBtn = views.filterIsInstance<Button>().firstOrNull {
-                it.text?.toString() == "Request permissions"
+
+            // Gateway tab is the visible screen; Settings is hidden until tapped.
+            val startBtn = views.filterIsInstance<Button>().first {
+                it.text?.toString() == "Start Gateway"
             }
-            assertNotNull("Request permissions button missing", requestBtn)
-            requestBtn!!.performClick()
+            assertEquals(View.VISIBLE, scrollContainer(startBtn).visibility)
+            val settingsTab = views.first { it.contentDescription == "Settings tab" }
+            assertNotNull("Settings tab missing", settingsTab)
+            settingsTab.performClick()
+
+            val grantBtn = allViews(content).filterIsInstance<Button>().firstOrNull {
+                it.text?.toString() == "Grant permissions"
+            }
+            assertNotNull("Grant permissions button missing", grantBtn)
+            assertEquals(View.VISIBLE, scrollContainer(grantBtn!!).visibility)
+            assertEquals(View.GONE, scrollContainer(startBtn).visibility)
+
+            // Tapping the button does request them (user-triggered only).
+            grantBtn.performClick()
             assertNotNull(
-                "Request permissions button should trigger the system dialog",
+                "Grant permissions button should trigger the system dialog",
                 Shadows.shadowOf(activity).lastRequestedPermission
             )
         } finally {

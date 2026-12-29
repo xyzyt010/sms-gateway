@@ -58,7 +58,8 @@
           {"name": "direction", "in": "query", "schema": {"type": "string", "enum": ["in", "out"]}},
           {"name": "status", "in": "query", "schema": {"type": "string", "enum": ["queued", "sending", "sent", "delivered", "failed", "received", "read"]}},
           {"name": "sim", "in": "query", "schema": {"type": "integer"}, "description": "SIM slot index"},
-          {"name": "since", "in": "query", "schema": {"type": "integer"}, "description": "Epoch milliseconds lower bound"}
+          {"name": "since", "in": "query", "schema": {"type": "integer"}, "description": "Epoch milliseconds lower bound (inclusive)"},
+          {"name": "before", "in": "query", "schema": {"type": "integer"}, "description": "Epoch milliseconds upper bound (exclusive) — use for older-message pagination"}
         ],
         "responses": {"200": {"description": "OK", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/MessageList"}}}}, "401": {"$ref": "#/components/responses/Unauthorized"}}
       }

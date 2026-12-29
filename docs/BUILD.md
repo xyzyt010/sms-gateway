@@ -110,9 +110,11 @@ cp android/keystore.properties.example android/keystore.properties
 ## On-device test checklist (please run through this)
 
 0. Fresh install: tapping the app icon opens the UI immediately with **no**
-   permission prompts and no crash (v1.0.1 regression check). Pressing
-   **Request permissions** shows the system dialog. If it ever closes,
-   capture `adb logcat -b crash` and open an issue.
+   permission prompts and no crash (dark theme by default). Switch tabs
+   Gateway / Settings / Logs and toggle *Settings → Appearance → Dark theme*
+   off/on to confirm the light theme. Pressing **Grant permissions** shows
+   the system dialog. If it ever closes, capture `adb logcat -b crash` and
+   open an issue.
 1. Single-SIM: receive SMS with screen off/locked; send via API; delivery
    report arrives.
 2. Dual-SIM: send with `simSlot` 0 and 1; check the right SIMs are used.
@@ -123,6 +125,13 @@ cp android/keystore.properties.example android/keystore.properties
 5. Kill the app process; send an SMS; service restarts and the message
    appears (pending-queue path).
 6. Reboot with auto-start on.
-7. Client disconnect/reconnect mid-SSE-stream.
-8. Realme/OPPO/Xiaomi/Samsung: follow the in-app battery guidance and
+7. Older messages: force-stop the app, send yourself an SMS (or have one
+   arrive while the phone is off), then open the app, grant *Read SMS
+   history* if asked and press Start Gateway. `GET /api/v1/messages` must
+   include that SMS with its original timestamp, ordered newest-first; page
+   back with `?before=<timestamp_ms>` and `?offset=`. Toggle *Settings →
+   Messages → Import SMS history* off to confirm no inbox rows are imported
+   on the next start.
+8. Client disconnect/reconnect mid-SSE-stream.
+9. Realme/OPPO/Xiaomi/Samsung: follow the in-app battery guidance and
    retest screen-off delivery over 30+ minutes.

@@ -295,6 +295,79 @@ fn messages_persist_across_restart() {
 }
 
 #[test]
+fn older_messages_are_backfilled_and_paginated_newest_first() {
+    let (gw, port, dir) = start_gateway(false);
+    let auth = basic(USER, PASS);
+    // Newest live message first...
+    gw.on_sms_inbound("+15550000001", "newest", None, None, None, 1_700_000_300_000);
+    // ...then older messages inserted later (inbox backfill after the
+    // gateway was off / pending queue drained on start).
+    gw.on_sms_inbound("+15550000002", "middle", None, None, None, 1_700_000_200_000);
+    gw.on_sms_inbound("+15550000003", "oldest", None, None, None, 1_700_000_100_000);
+
+    // Listing is newest-first by SMS timestamp, regardless of insert order.
+    let (code, v) = request(port, "GET", "/api/v1/messages", Some(&auth), None);
+    assert_eq!(code, 200);
+    assert_eq!(v["total"], 3);
+    let bodies: Vec<&str> = v["messages"].as_array().unwrap().iter()
+        .map(|m| m["body"].as_str().unwrap()).collect();
+    assert_eq!(bodies, vec!["newest", "middle", "oldest"]);
+
+    // `before` retrieves only messages older than a timestamp.
+    let (code, v) = request(port, "GET", "/api/v1/messages?before=1700000250000", Some(&auth), None);
+    assert_eq!(code, 200);
+    assert_eq!(v["total"], 2);
+    let bodies: Vec<&str> = v["messages"].as_array().unwrap().iter()
+        .map(|m| m["body"].as_str().unwrap()).collect();
+    assert_eq!(bodies, vec!["middle", "oldest"]);
+
+    // Offset paging reaches the oldest backfilled message.
+    let (code, v) = request(port, "GET", "/api/v1/messages?limit=1&offset=2", Some(&auth), None);
+    assert_eq!(code, 200);
+    assert_eq!(v["total"], 3);
+    assert_eq!(v["messages"][0]["body"], "oldest");
+
+    // Backfilled messages persist across a gateway restart.
+    gw.stop();
+    std::thread::sleep(Duration::from_millis(200));
+    let port2 = free_port();
+    let cfg = CoreConfig {
+        device_name: "test-gateway".to_string(),
+        port: port2,
+        username: USER.to_string(),
+        password: PASS.to_string(),
+        token: TOKEN.to_string(),
+        interfaces: vec![NetInterface {
+            name: "lo".to_string(),
+            kind: "loopback".to_string(),
+            addresses: vec!["127.0.0.1".to_string()],
+            is_active: true,
+            is_vpn: false,
+            api_enabled: true,
+            discovery_enabled: false,
+        }],
+        tls_enabled: false,
+        data_dir: dir.to_string_lossy().into_owned(),
+        ..Default::default()
+    };
+    let gw2 = Gateway::new(cfg, dir.clone());
+    gw2.start().expect("restart");
+    for _ in 0..50 {
+        if TcpStream::connect(("127.0.0.1", port2)).is_ok() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let (code, v) = request(port2, "GET", "/api/v1/messages?limit=2&offset=1", Some(&auth), None);
+    assert_eq!(code, 200);
+    assert_eq!(v["total"], 3);
+    assert_eq!(v["messages"][0]["body"], "middle");
+    assert_eq!(v["messages"][1]["body"], "oldest");
+    gw2.stop();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn sse_stream_reports_new_messages() {
     let (gw, port, dir) = start_gateway(false);
     let mut s = TcpStream::connect(("127.0.0.1", port)).expect("connect sse");

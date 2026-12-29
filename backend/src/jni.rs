@@ -453,7 +453,7 @@ pub extern "system" fn Java_net_localgateway_bridge_NativeBridge_nativeListMessa
 ) -> JString {
     let text = catch_unwind(AssertUnwindSafe(|| -> String {
         match with_gateway(|g| {
-            let (msgs, total) = g.store().list_messages(limit.max(1) as usize, offset.max(0) as usize, None, None, None, None, None);
+            let (msgs, total) = g.store().list_messages(limit.max(1) as usize, offset.max(0) as usize, None, None, None, None, None, None);
             serde_json::json!({"messages": msgs, "total": total}).to_string()
         }) {
             Some(s) => s,

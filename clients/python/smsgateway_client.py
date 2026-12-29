@@ -103,10 +103,11 @@ class SmsGatewayClient:
         return self._request("GET", "/api/v1/openapi.json")
 
     def list_messages(self, limit=None, offset=None, sender=None, direction=None,
-                      status=None, sim=None, since=None):
+                      status=None, sim=None, since=None, before=None):
         params = {k: v for k, v in {
             "limit": limit, "offset": offset, "sender": sender,
             "direction": direction, "status": status, "sim": sim, "since": since,
+            "before": before,
         }.items() if v is not None}
         return self._request("GET", "/api/v1/messages", params=params)
 
