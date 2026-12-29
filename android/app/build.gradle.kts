@@ -22,8 +22,8 @@ android {
         applicationId = "net.localgateway"
         minSdk = 26
         targetSdk = 34
-        versionCode = 1
-        versionName = "1.0.0"
+        versionCode = 2
+        versionName = "1.0.1"
         ndk {
             // Prebuilt Rust .so files live in src/main/jniLibs/<abi>/libsmsgateway.so
             // (produced by scripts/build-android.sh). arm64-v8a = real phones.
@@ -60,6 +60,13 @@ android {
     kotlinOptions {
         jvmTarget = "17"
     }
+    testOptions {
+        unitTests {
+            // Robolectric (JVM tests only — never shipped in the APK) needs
+            // Android resources to launch MainActivity and prove it opens.
+            isIncludeAndroidResources = true
+        }
+    }
 }
 
 dependencies {
@@ -67,4 +74,7 @@ dependencies {
     // the dependency tree stays trivially auditable (no AndroidX, no
     // analytics, no crash reporting — nothing that phones home).
     testImplementation("junit:junit:4.13.2")
+    // Test-only: launches MainActivity on the JVM to guard against
+    // launch crashes without needing a physical device.
+    testImplementation("org.robolectric:robolectric:4.13")
 }

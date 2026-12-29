@@ -48,8 +48,14 @@ A self-hosted SMS gateway for Android with a Rust core — the same core job as
 
 ## Quick start
 
-1. Build (see [docs/BUILD.md](docs/BUILD.md)) or use the APKs in `dist/`.
-2. Install on the phone, grant SMS + Phone permissions, press **Start**.
+1. Download the latest APKs from
+   [Releases](https://github.com/xyzyt010/sms-gateway/releases/latest) (or
+   build with [docs/BUILD.md](docs/BUILD.md) / use `dist/` after building).
+   **Use v1.0.1 or newer** — the v1.0.0 APKs crashed on launch because of a
+   JNI function-table bug; v1.0.1 fixes it. The app opens with no permissions
+   granted and does not prompt on launch.
+2. Install on the phone, press **Request permissions** (or **Start**, which
+   asks for them), grant SMS + Phone permissions, then press **Start**.
    - **Android 13+ sideloaded install:** Android may grey out the **SMS**
      permission ("Restricted setting") for apps installed from an APK file —
      this gates **both** receiving (`RECEIVE_SMS`) and sending (`SEND_SMS`).
@@ -85,7 +91,8 @@ curl -k -u user-xxxx:'password' https://192.168.1.50:8080/api/v1/messages
 | `clients/python/` | Stdlib-only Python client + CLI + discovery |
 | `clients/linux/` | Linux integration example |
 | `docs/` | Build, security, networking, API docs |
-| `scripts/build-android.sh` | One-shot reproducible build (Rust ABIs + APKs) |
+| `scripts/build-android.sh` | One-shot reproducible build (Rust ABIs + tests + APKs) |
+| `scripts/test-jni.sh` | Host-JVM test of the real JNI exports (`scripts/jni-host/NativeBridge.java`) |
 | `dist/` | Built APKs (after running the build script) |
 
 ## Docs
@@ -97,11 +104,15 @@ curl -k -u user-xxxx:'password' https://192.168.1.50:8080/api/v1/messages
 
 ## Status / honesty notes
 
-- Tested core: Rust integration suite (9 tests) + host-binary end-to-end over
-  HTTPS (discovery, auth, inject/send/delivery, SSE) on Linux. The Android
-  app compiles to debug + release APKs; **on-device testing on your phone
-  (especially dual-SIM and aggressive-OEM battery behaviour) is still
-  required before relying on it** — see the testing checklist in
+- Tested core: Rust suite (3 JNI-table unit tests + 9 integration tests),
+  host-binary end-to-end over HTTPS (discovery, auth, inject/send/delivery,
+  SSE), the host-JVM JNI bridge test (all 14 JNI exports, real `nativeStart`
+  with TLS + loopback listener, inbound store, outbound status, credential
+  rotation, stop), and a Robolectric JVM launch test proving `MainActivity`
+  reaches onResume and shows its UI with no permissions, no native library
+  and no keystore. **On-device testing on your phone (real telephony,
+  dual-SIM and aggressive-OEM battery behaviour) is still required before
+  relying on it** — see the testing checklist in
   [docs/BUILD.md](docs/BUILD.md).
 - Inbound SIM attribution is best-effort: Android does not reliably report
   which subscription an incoming SMS used (see `SmsReceiver`).

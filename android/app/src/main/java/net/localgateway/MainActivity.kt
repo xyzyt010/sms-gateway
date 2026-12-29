@@ -62,21 +62,57 @@ class MainActivity : Activity() {
 
     private var currentIfaces: List<NetworkInfoProvider.Iface> = emptyList()
     private var passwordVisible = false
+    private var uiReady = false
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         credsStore = CredentialStore(this)
-        setContentView(buildUi())
+        // The app must open and show its UI with NO permissions granted and
+        // without prompting for anything on first launch. Permissions are
+        // requested only when the user taps "Request permissions" or "Start".
+        uiReady = try {
+            setContentView(buildUi())
+            true
+        } catch (t: Throwable) {
+            android.util.Log.e("MainActivity", "UI build failed", t)
+            showFallbackUi(t)
+            false
+        }
 
         if (!NativeBridge.libraryLoaded) {
-            Toast.makeText(this, NativeBridge.loadError, Toast.LENGTH_LONG).show()
+            Toast.makeText(
+                this,
+                NativeBridge.loadError ?: "Native core unavailable — UI only",
+                Toast.LENGTH_LONG
+            ).show()
         }
-        maybeRequestPermissionsOnFirstRun()
+    }
+
+    /** Last-resort UI so even an unexpected UI-construction failure shows a screen. */
+    private fun showFallbackUi(t: Throwable) {
+        try {
+            val tv = TextView(this).apply {
+                setPadding(dp(24), dp(48), dp(24), dp(24))
+                textSize = 14f
+                setTextColor(Color.BLACK)
+                text = "SMS Gateway (Local)\n\n" +
+                    "The main screen failed to initialise (${t.javaClass.simpleName}: ${t.message}).\n\n" +
+                    "The app is still open. Reopen it, or reinstall the latest APK."
+            }
+            setContentView(ScrollView(this).apply { addView(tv) })
+        } catch (t2: Throwable) {
+            android.util.Log.e("MainActivity", "fallback UI failed", t2)
+        }
     }
 
     override fun onResume() {
         super.onResume()
-        refreshAll()
+        if (!uiReady) return
+        try {
+            refreshAll()
+        } catch (t: Throwable) {
+            android.util.Log.e("MainActivity", "refreshAll failed", t)
+        }
         startPeriodicRefresh()
     }
 
@@ -255,23 +291,39 @@ class MainActivity : Activity() {
     // ------------------------------------------------------------ refresh
 
     private fun refreshAll() {
-        val settings = credsStore.loadSettings()
-        autoStartSwitch.isChecked = settings.gatewayEnabled
-        tlsSwitch.isChecked = settings.tlsEnabled
-        logBodiesSwitch.isChecked = settings.logBodies
-        portEdit.setText(settings.port.toString())
-        refreshCredentials()
-        refreshInterfaces()
-        refreshStatus()
-        refreshMessages()
-        refreshPermissionsAndBattery()
+        if (!uiReady) return
+        guard("settings") {
+            val settings = credsStore.loadSettings()
+            autoStartSwitch.isChecked = settings.gatewayEnabled
+            tlsSwitch.isChecked = settings.tlsEnabled
+            logBodiesSwitch.isChecked = settings.logBodies
+            portEdit.setText(settings.port.toString())
+        }
+        guard("credentials") { refreshCredentials() }
+        guard("interfaces") { refreshInterfaces() }
+        guard("status") { refreshStatus() }
+        guard("messages") { refreshMessages() }
+        guard("permissions") { refreshPermissionsAndBattery() }
+    }
+
+    /** Run one UI refresh step; an unexpected failure must never kill the app. */
+    private inline fun guard(what: String, block: () -> Unit) {
+        try {
+            block()
+        } catch (t: Throwable) {
+            android.util.Log.e("MainActivity", "refresh($what) failed", t)
+        }
     }
 
     private fun startPeriodicRefresh() {
         stopPeriodicRefresh()
         val r = object : Runnable {
             override fun run() {
-                refreshStatus()
+                try {
+                    if (uiReady) refreshStatus()
+                } catch (t: Throwable) {
+                    android.util.Log.e("MainActivity", "periodic refresh failed", t)
+                }
                 handler.postDelayed(this, 3000)
             }
         }
@@ -285,13 +337,28 @@ class MainActivity : Activity() {
     }
 
     private fun refreshCredentials() {
-        val c = credsStore.loadCredentials()
-        val pw = if (passwordVisible) c.password else "•".repeat(minOf(c.password.length, 24))
-        credentialsText.text = "Username: ${c.username}\nPassword: $pw\nToken:    ${c.token}"
+        try {
+            val c = credsStore.loadCredentials()
+            val pw = if (passwordVisible) c.password else "•".repeat(minOf(c.password.length, 24))
+            val warning = credsStore.lastError?.let { "\n\n⚠ $it" } ?: ""
+            credentialsText.text = "Username: ${c.username}\nPassword: $pw\nToken:    ${c.token}$warning"
+        } catch (t: Throwable) {
+            credentialsText.text = "Credentials unavailable: ${t.javaClass.simpleName}: ${t.message}"
+        }
     }
 
     private fun refreshInterfaces() {
-        currentIfaces = NetworkInfoProvider.collect(this)
+        val ifaces = try {
+            NetworkInfoProvider.collect(this)
+        } catch (t: Throwable) {
+            android.util.Log.e("MainActivity", "interface enumeration failed", t)
+            interfacesContainer.removeAllViews()
+            interfacesContainer.addView(bodyText(
+                "Could not read network interfaces: ${t.javaClass.simpleName}: ${t.message}"
+            ))
+            return
+        }
+        currentIfaces = ifaces
         interfacesContainer.removeAllViews()
         if (currentIfaces.isEmpty()) {
             interfacesContainer.addView(bodyText("No network interfaces found (is Wi-Fi on?)"))
@@ -358,7 +425,10 @@ class MainActivity : Activity() {
         val running = NativeBridge.isRunning()
         startStopButton.text = if (running) "Stop gateway" else "Start gateway"
         if (!running) {
-            statusText.text = "Server: stopped\nCore version: ${NativeBridge.version()}\n" +
+            val coreError = if (!NativeBridge.libraryLoaded) {
+                "\n⚠ ${NativeBridge.loadError ?: "Native core unavailable"}"
+            } else ""
+            statusText.text = "Server: stopped\nCore version: ${NativeBridge.version()}$coreError\n" +
                 "Press Start to begin listening. SMS received while stopped is " +
                 "queued by Android and imported on start."
             listenersText.text = ""
@@ -411,20 +481,24 @@ class MainActivity : Activity() {
                 }
             }
             refreshLog()
-        } catch (e: Exception) {
-            statusText.text = "Server: running (status parse error: ${e.message})"
+        } catch (t: Throwable) {
+            statusText.text = "Server: running (status unavailable: ${t.javaClass.simpleName}: ${t.message})"
         }
         refreshSims()
     }
 
     private fun refreshSims() {
-        val sims = SimInfoProvider.collect(this)
-        simsText.text = if (sims.isEmpty()) {
-            "No SIM info (grant Phone permission, or device has no readable subscription)."
-        } else {
-            sims.joinToString("\n") {
-                "• Slot ${it.slot}: ${it.carrier.ifEmpty { "unknown carrier" }} (subscription ${it.subscriptionId})"
+        try {
+            val sims = SimInfoProvider.collect(this)
+            simsText.text = if (sims.isEmpty()) {
+                "No SIM info (grant Phone permission, or device has no readable subscription)."
+            } else {
+                sims.joinToString("\n") {
+                    "• Slot ${it.slot}: ${it.carrier.ifEmpty { "unknown carrier" }} (subscription ${it.subscriptionId})"
+                }
             }
+        } catch (t: Throwable) {
+            simsText.text = "SIM info unavailable: ${t.javaClass.simpleName}: ${t.message}"
         }
     }
 
@@ -450,8 +524,8 @@ class MainActivity : Activity() {
                 sb.append("   ${body.take(120).replace("\n", " ")}\n")
             }
             messagesText.text = sb.toString().trim()
-        } catch (e: Exception) {
-            messagesText.text = "Messages unavailable: ${e.message}"
+        } catch (t: Throwable) {
+            messagesText.text = "Messages unavailable: ${t.javaClass.simpleName}: ${t.message}"
         }
     }
 
@@ -463,13 +537,17 @@ class MainActivity : Activity() {
                 sb.append(arr.optString(i)).append("\n")
             }
             logText.text = if (sb.isEmpty()) "(no log lines yet)" else sb.toString().trim()
-        } catch (_: Exception) {
+        } catch (_: Throwable) {
             logText.text = "(log unavailable)"
         }
     }
 
     private fun refreshPermissionsAndBattery() {
-        fun granted(p: String) = checkSelfPermission(p) == PackageManager.PERMISSION_GRANTED
+        fun granted(p: String) = try {
+            checkSelfPermission(p) == PackageManager.PERMISSION_GRANTED
+        } catch (_: Throwable) {
+            false
+        }
         val lines = listOf(
             "RECEIVE_SMS" to android.Manifest.permission.RECEIVE_SMS,
             "SEND_SMS" to android.Manifest.permission.SEND_SMS,
@@ -485,7 +563,7 @@ class MainActivity : Activity() {
         val ignoring = try {
             val pm = getSystemService(PowerManager::class.java)
             pm.isIgnoringBatteryOptimizations(packageName)
-        } catch (_: Exception) {
+        } catch (_: Throwable) {
             false
         }
         val manufacturer = (Build.MANUFACTURER ?: "").lowercase(Locale.US)
@@ -543,18 +621,15 @@ class MainActivity : Activity() {
     }
 
     private fun copyCredentials() {
-        val c = credsStore.loadCredentials()
-        val text = "SMS Gateway\nURL: (see app → Server → Base URLs)\n" +
-            "Username: ${c.username}\nPassword: ${c.password}\nToken: ${c.token}"
-        val cm = getSystemService(ClipboardManager::class.java)
-        cm.setPrimaryClip(ClipData.newPlainText("smsgateway-credentials", text))
-        toast("Credentials copied")
-    }
-
-    private fun maybeRequestPermissionsOnFirstRun() {
-        val needed = neededPermissions()
-        if (needed.isNotEmpty()) {
-            requestPermissions(needed.toTypedArray(), REQ_PERMISSIONS)
+        try {
+            val c = credsStore.loadCredentials()
+            val text = "SMS Gateway\nURL: (see app → Server → Base URLs)\n" +
+                "Username: ${c.username}\nPassword: ${c.password}\nToken: ${c.token}"
+            val cm = getSystemService(ClipboardManager::class.java)
+            cm.setPrimaryClip(ClipData.newPlainText("smsgateway-credentials", text))
+            toast("Credentials copied")
+        } catch (t: Throwable) {
+            toast("Copy failed: ${t.message}")
         }
     }
 
@@ -584,10 +659,10 @@ class MainActivity : Activity() {
 
     override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
-        if (requestCode == REQ_PERMISSIONS) {
-            refreshPermissionsAndBattery()
-            refreshInterfaces()
-            refreshSims()
+        if (requestCode == REQ_PERMISSIONS && uiReady) {
+            guard("permissions") { refreshPermissionsAndBattery() }
+            guard("interfaces") { refreshInterfaces() }
+            guard("sims") { refreshSims() }
             val denied = permissions.filterIndexed { i, _ ->
                 grantResults.getOrElse(i) { PackageManager.PERMISSION_DENIED } != PackageManager.PERMISSION_GRANTED
             }

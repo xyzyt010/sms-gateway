@@ -125,19 +125,22 @@ class GatewayService : Service() {
         val simArr = JSONArray()
         sims.forEach { simArr.put(it.toJson()) }
 
-        val config = JSONObject()
-            .put("deviceName", settings.deviceName)
-            .put("port", settings.port)
-            .put("username", creds.username)
-            .put("password", creds.password)
-            .put("token", creds.token)
-            .put("interfaces", ifaceArr)
-            .put("tlsEnabled", settings.tlsEnabled)
-            .put("fileLogging", true)
-            .put("logBodies", settings.logBodies)
-            .put("rateLimitPerMin", settings.rateLimitPerMin)
-            .put("simulate", false)
-            .put("dataDir", filesDir.absolutePath)
+        // Keys MUST match Rust's CoreConfig serde field names (snake_case);
+        // see CoreConfigJson and the unit/host-JNI tests that pin them.
+        val config = CoreConfigJson.build(
+            deviceName = settings.deviceName,
+            port = settings.port,
+            username = creds.username,
+            password = creds.password,
+            token = creds.token,
+            interfaces = ifaceArr,
+            tlsEnabled = settings.tlsEnabled,
+            fileLogging = true,
+            logBodies = settings.logBodies,
+            rateLimitPerMin = settings.rateLimitPerMin,
+            simulate = false,
+            dataDir = filesDir.absolutePath,
+        )
 
         if (!NativeBridge.start(config.toString())) {
             Log.e(TAG, "NativeBridge.start failed")

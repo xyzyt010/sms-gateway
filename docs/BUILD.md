@@ -18,9 +18,11 @@
 ```
 
 This builds the Rust `.so` for both ABIs (with the NDK clang), runs the Rust
-test suite, then builds debug + release APKs into `dist/`. It auto-detects
-the SDK/NDK from `$ANDROID_HOME` / `$ANDROID_SDK_ROOT` / `$ANDROID_NDK_HOME`
-or a local `./toolchain/sdk` + `./toolchain/jdk` layout.
+test suite and the host-JVM JNI bridge test, then builds debug + release APKs
+and runs the JVM tests (including a Robolectric `MainActivity` launch test)
+into `dist/`. It auto-detects the SDK/NDK from `$ANDROID_HOME` /
+`$ANDROID_SDK_ROOT` / `$ANDROID_NDK_HOME` or a local `./toolchain/sdk` +
+`./toolchain/jdk` layout.
 
 ## Manual steps
 
@@ -56,9 +58,23 @@ Notes:
 ## Tests
 
 ```bash
-cd backend && cargo test                 # 9 integration tests over raw TCP HTTP
-cd android && ./gradlew testDebugUnitTest # Kotlin/JVM unit tests
+cd backend && cargo test                 # 3 JNI-table unit tests + 9 integration tests (raw TCP HTTP)
+./scripts/test-jni.sh                    # runs all 14 real JNI exports on a host JVM
+cd android && ./gradlew testDebugUnitTest # Kotlin logic + Robolectric MainActivity launch test
 ```
+
+`scripts/test-jni.sh` loads the host build of the Rust library into a desktop
+JVM (`scripts/jni-host/NativeBridge.java` mirrors the Kotlin `NativeBridge`),
+starts a real gateway with the same `CoreConfig` JSON the app sends, and
+exercises every JNI export. This is the regression guard for the v1.0.0
+launch crash (hand-written JNIEnv table indices were off by one, so the first
+`nativeVersion()` call invoked the wrong JVM function and segfaulted).
+
+`MainActivityLaunchTest` (Robolectric, test classpath only) launches the
+activity with no permissions, no native library and no AndroidKeyStore,
+asserts the UI is shown and that first launch does **not** auto-prompt for
+permissions, and checks the `CoreConfig` JSON keys match Rust's snake_case
+serde fields.
 
 ## Release signing
 
@@ -80,7 +96,11 @@ cp android/keystore.properties.example android/keystore.properties
 - All Rust dependencies are pinned by `backend/Cargo.lock`; all Gradle
   dependencies by the wrapper + versions in `build.gradle.kts` (AGP 8.5.2,
   Kotlin 1.9.24). The Android app itself has **zero** third-party library
-  dependencies (framework APIs only).
+  dependencies beyond Kotlin's stdlib (framework APIs only; see
+  `./gradlew :app:dependencies --configuration releaseRuntimeClasspath`).
+  Robolectric is a **test-only** dependency (not in the APK); it pulls
+  `androidx.test:monitor` transitively, which is why `android.useAndroidX=true`
+  is set in `gradle.properties` purely for the test classpath.
 - Dependency audit: `cargo tree` (Rust) shows: serde/serde_json, rand, sha2,
   hex, socket2; TLS (default feature): rustls + ring + rcgen +
   rustls-pemfile. None of these perform networking beyond the sockets this
@@ -89,6 +109,10 @@ cp android/keystore.properties.example android/keystore.properties
 
 ## On-device test checklist (please run through this)
 
+0. Fresh install: tapping the app icon opens the UI immediately with **no**
+   permission prompts and no crash (v1.0.1 regression check). Pressing
+   **Request permissions** shows the system dialog. If it ever closes,
+   capture `adb logcat -b crash` and open an issue.
 1. Single-SIM: receive SMS with screen off/locked; send via API; delivery
    report arrives.
 2. Dual-SIM: send with `simSlot` 0 and 1; check the right SIMs are used.

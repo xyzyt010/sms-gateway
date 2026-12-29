@@ -11,6 +11,10 @@ package net.localgateway.bridge
  * All payloads crossing this boundary are JSON strings. Return codes:
  * 0 = success, -1 = failure (see Rust `jni.rs`; every export is
  * catch_unwind-wrapped there so a Rust panic can never abort the VM).
+ *
+ * The UI must open even when the native core cannot: every native call is
+ * wrapped so a missing symbol / ABI mismatch degrades to a safe default and
+ * an error message shown in the app instead of crashing the process.
  */
 object NativeBridge {
 
@@ -27,72 +31,136 @@ object NativeBridge {
             System.loadLibrary("smsgateway")
             libraryLoaded = true
         } catch (t: Throwable) {
-            loadError = "libsmsgateway.so failed to load (${t.javaClass.simpleName}: ${t.message}). " +
-                "Rebuild with scripts/build-android.sh for your device ABI (arm64-v8a / x86_64)."
-            libraryLoaded = false
+            fail("load", t)
         }
     }
 
-    /** Core version string from Rust, e.g. "1.0.0". */
-    fun version(): String = if (libraryLoaded) nativeVersion() ?: "?" else "?"
+    /** Record a native failure and disable further native calls this process. */
+    private fun fail(stage: String, t: Throwable) {
+        libraryLoaded = false
+        loadError = "Native core failed ($stage: ${t.javaClass.simpleName}: ${t.message}). " +
+            "Rebuild with scripts/build-android.sh for your device ABI (arm64-v8a / x86_64)."
+    }
 
-    fun isRunning(): Boolean = libraryLoaded && nativeIsRunning()
+    /** Core version string from Rust, e.g. "1.0.0". */
+    fun version(): String =
+        if (libraryLoaded) try {
+            nativeVersion() ?: "?"
+        } catch (t: Throwable) {
+            fail("version", t); "?"
+        } else "?"
+
+    fun isRunning(): Boolean =
+        if (libraryLoaded) try {
+            nativeIsRunning()
+        } catch (t: Throwable) {
+            fail("isRunning", t); false
+        } else false
 
     /** Start the Rust core. [configJson] is a CoreConfig JSON object. */
-    fun start(configJson: String): Boolean = libraryLoaded && nativeStart(configJson) == 0
+    fun start(configJson: String): Boolean =
+        if (libraryLoaded) try {
+            nativeStart(configJson) == 0
+        } catch (t: Throwable) {
+            fail("start", t); false
+        } else false
 
     fun stop() {
-        if (libraryLoaded) nativeStop()
+        if (libraryLoaded) try {
+            nativeStop()
+        } catch (t: Throwable) {
+            fail("stop", t)
+        }
     }
 
     fun setInterfaces(interfacesJson: String) {
-        if (libraryLoaded) nativeSetInterfaces(interfacesJson)
+        if (libraryLoaded) try {
+            nativeSetInterfaces(interfacesJson)
+        } catch (t: Throwable) {
+            fail("setInterfaces", t)
+        }
     }
 
     fun setSims(simsJson: String) {
-        if (libraryLoaded) nativeSetSims(simsJson)
+        if (libraryLoaded) try {
+            nativeSetSims(simsJson)
+        } catch (t: Throwable) {
+            fail("setSims", t)
+        }
     }
 
     fun updateCredentials(username: String, password: String, token: String) {
         if (!libraryLoaded) return
-        val json = org.json.JSONObject()
-            .put("username", username)
-            .put("password", password)
-            .put("token", token)
-            .toString()
-        nativeUpdateCredentials(json)
+        try {
+            val json = org.json.JSONObject()
+                .put("username", username)
+                .put("password", password)
+                .put("token", token)
+                .toString()
+            nativeUpdateCredentials(json)
+        } catch (t: Throwable) {
+            fail("updateCredentials", t)
+        }
     }
 
     fun updateRuntimeOptions(port: Int?, tlsEnabled: Boolean?) {
         if (!libraryLoaded) return
-        val json = org.json.JSONObject()
-        if (port != null) json.put("port", port)
-        if (tlsEnabled != null) json.put("tlsEnabled", tlsEnabled)
-        nativeUpdateRuntimeOptions(json.toString())
+        try {
+            val json = org.json.JSONObject()
+            if (port != null) json.put("port", port)
+            if (tlsEnabled != null) json.put("tlsEnabled", tlsEnabled)
+            nativeUpdateRuntimeOptions(json.toString())
+        } catch (t: Throwable) {
+            fail("updateRuntimeOptions", t)
+        }
     }
 
     /** Store an inbound SMS in the Rust core. Returns the message id or null. */
     fun onSmsReceived(smsJson: String): String? =
-        if (libraryLoaded) nativeOnSmsReceived(smsJson) else null
+        if (libraryLoaded) try {
+            nativeOnSmsReceived(smsJson)
+        } catch (t: Throwable) {
+            fail("onSmsReceived", t); null
+        } else null
 
     /** Queued outbound messages (JSON array) for the send poller. */
     fun takeOutbound(): String =
-        if (libraryLoaded) nativeTakeOutbound() ?: "[]" else "[]"
+        if (libraryLoaded) try {
+            nativeTakeOutbound() ?: "[]"
+        } catch (t: Throwable) {
+            fail("takeOutbound", t); "[]"
+        } else "[]"
 
     /** Report a telephony result. status: sending|sent|delivered|failed. */
     fun reportOutbound(id: String, status: String, resultCode: Int, detail: String) {
-        if (libraryLoaded) nativeReportOutbound(id, status, resultCode, detail)
+        if (!libraryLoaded) return
+        try {
+            nativeReportOutbound(id, status, resultCode, detail)
+        } catch (t: Throwable) {
+            fail("reportOutbound", t)
+        }
     }
 
     fun statusJson(): String =
-        if (libraryLoaded) nativeStatusJson() ?: "{\"running\":false}" else "{\"running\":false}"
+        if (libraryLoaded) try {
+            nativeStatusJson() ?: "{\"running\":false}"
+        } catch (t: Throwable) {
+            fail("statusJson", t); "{\"running\":false}"
+        } else "{\"running\":false}"
 
     fun logTail(limit: Int): String =
-        if (libraryLoaded) nativeLogTail(limit) ?: "[]" else "[]"
+        if (libraryLoaded) try {
+            nativeLogTail(limit) ?: "[]"
+        } catch (t: Throwable) {
+            fail("logTail", t); "[]"
+        } else "[]"
 
     fun listMessages(limit: Int, offset: Int): String =
-        if (libraryLoaded) nativeListMessages(limit, offset) ?: "{\"messages\":[],\"total\":0}"
-        else "{\"messages\":[],\"total\":0}"
+        if (libraryLoaded) try {
+            nativeListMessages(limit, offset) ?: "{\"messages\":[],\"total\":0}"
+        } catch (t: Throwable) {
+            fail("listMessages", t); "{\"messages\":[],\"total\":0}"
+        } else "{\"messages\":[],\"total\":0}"
 
     // ---- raw JNI (implemented in Rust jni.rs) ----
 

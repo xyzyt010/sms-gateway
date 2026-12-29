@@ -14,7 +14,10 @@ pub mod store;
 pub mod tls;
 pub mod util;
 
-#[cfg(target_os = "android")]
+// The JNI bridge is plain std + libc-free code: it is compiled on every
+// platform so the host test-suite (and scripts/test-jni.sh) can exercise the
+// exact same exports against a real desktop JVM, catching ABI/table mistakes
+// before they reach a phone.
 pub mod jni;
 
 pub use gateway::Gateway;

@@ -63,10 +63,13 @@ ls -lh "$ROOT"/android/app/src/main/jniLibs/*/libsmsgateway.so
 echo "== Running Rust tests (host)"
 cargo test --quiet
 
+echo "== Running host-JVM JNI bridge test"
+"$ROOT/scripts/test-jni.sh"
+
 # ---- APKs -------------------------------------------------------------------
 cd "$ROOT/android"
-echo "== Building APKs (Gradle)"
-./gradlew assembleDebug assembleRelease --console=plain
+echo "== Building APKs + running JVM tests (Gradle)"
+./gradlew assembleDebug assembleRelease testDebugUnitTest --console=plain
 
 mkdir -p "$ROOT/dist"
 cp app/build/outputs/apk/debug/app-debug.apk "$ROOT/dist/smsgateway-debug.apk"

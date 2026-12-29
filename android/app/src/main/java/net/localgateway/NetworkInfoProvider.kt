@@ -46,7 +46,23 @@ object NetworkInfoProvider {
             .put("discovery_enabled", discoveryEnabled)
     }
 
+    private const val TAG = "NetworkInfoProvider"
+
     fun collect(context: Context): List<Iface> {
+        return try {
+            collectUnsafe(context)
+        } catch (t: Throwable) {
+            // Interface enumeration must never crash the UI or the service.
+            android.util.Log.w(TAG, "interface enumeration failed; using loopback fallback", t)
+            val saved = try { CredentialStore(context).ifacePrefs()["lo"] } catch (_: Throwable) { null }
+            listOf(
+                Iface("lo", "loopback", listOf("127.0.0.1"), true, false,
+                    saved?.first ?: true, saved?.second ?: false)
+            )
+        }
+    }
+
+    private fun collectUnsafe(context: Context): List<Iface> {
         val ctx = context.applicationContext
         val cm = ctx.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
 
@@ -95,9 +111,9 @@ object NetworkInfoProvider {
         }
 
         for (ni in enumerations) {
-            val name = ni.name ?: continue
-            val isLoopback = ni.isLoopback
-            val up = try { ni.isUp } catch (_: Exception) { false }
+            val name = try { ni.name } catch (_: Throwable) { null } ?: continue
+            val isLoopback = try { ni.isLoopback } catch (_: Throwable) { false }
+            val up = try { ni.isUp } catch (_: Throwable) { false }
             if (!up && !isLoopback) continue
 
             val addrs = mutableListOf<String>()

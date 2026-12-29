@@ -5,6 +5,7 @@ import android.content.SharedPreferences
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
 import android.util.Base64
+import android.util.Log
 import org.json.JSONObject
 import java.security.KeyStore
 import java.security.SecureRandom
@@ -22,14 +23,31 @@ import javax.crypto.spec.GCMParameterSpec
  * it) and stored as base64(iv || ciphertext) in private SharedPreferences.
  * Nothing is ever backed up ([android:allowBackup=false]) or transmitted:
  * credentials are handed to the Rust core in-process over JNI at start.
+ *
+ * Robustness: the UI must always open. Every keystore/prefs failure is caught
+ * here; if secure persistence is unavailable the credentials stay valid in
+ * memory for this process (never written as plaintext) and [lastError] is
+ * surfaced in the UI.
  */
 class CredentialStore(context: Context) {
 
     private val appContext = context.applicationContext
-    private val securePrefs: SharedPreferences =
+    private val securePrefs: SharedPreferences? = try {
         appContext.getSharedPreferences(PREFS_SECURE, Context.MODE_PRIVATE)
-    private val plainPrefs: SharedPreferences =
+    } catch (t: Throwable) {
+        Log.e(TAG, "secure preferences unavailable", t)
+        null
+    }
+    private val plainPrefs: SharedPreferences? = try {
         appContext.getSharedPreferences(PREFS_PLAIN, Context.MODE_PRIVATE)
+    } catch (t: Throwable) {
+        Log.e(TAG, "preferences unavailable", t)
+        null
+    }
+
+    /** Last non-fatal credential-storage problem, shown in the UI. */
+    val lastError: String?
+        get() = lastErrorGlobal
 
     data class Credentials(val username: String, val password: String, val token: String)
 
@@ -46,63 +64,107 @@ class CredentialStore(context: Context) {
         val rateLimitPerMin: Int = 300,
     )
 
-    fun loadCredentials(): Credentials {
-        val blob = securePrefs.getString(KEY_CREDS, null)
+    fun loadCredentials(): Credentials = synchronized(credentialLock) {
+        memoryCache?.let { return it }
+        val blob = try {
+            securePrefs?.getString(KEY_CREDS, null)
+        } catch (t: Throwable) {
+            Log.w(TAG, "could not read stored credentials", t)
+            null
+        }
         if (blob != null) {
             try {
                 val json = JSONObject(decrypt(blob))
-                return Credentials(
+                val creds = Credentials(
                     json.getString("username"),
                     json.getString("password"),
                     json.getString("token"),
                 )
-            } catch (e: Exception) {
+                memoryCache = creds
+                lastErrorGlobal = null
+                return creds
+            } catch (t: Throwable) {
                 // Corrupt/undecryptable (e.g. keystore reset): regenerate below
                 // rather than crash; the user sees fresh credentials in the UI.
-                android.util.Log.w(TAG, "stored credentials undecryptable, regenerating", e)
+                Log.w(TAG, "stored credentials undecryptable, regenerating", t)
+                lastErrorGlobal = "Stored credentials could not be decrypted; new ones were generated."
             }
         }
         val fresh = generateCredentials()
-        saveCredentials(fresh)
-        return fresh
+        memoryCache = fresh
+        persistLocked(fresh)
+        fresh
     }
 
-    fun saveCredentials(creds: Credentials) {
-        val json = JSONObject()
-            .put("username", creds.username)
-            .put("password", creds.password)
-            .put("token", creds.token)
-            .toString()
-        securePrefs.edit().putString(KEY_CREDS, encrypt(json)).apply()
+    fun saveCredentials(creds: Credentials) = synchronized(credentialLock) {
+        memoryCache = creds
+        persistLocked(creds)
+    }
+
+    private fun persistLocked(creds: Credentials) {
+        val prefs = securePrefs
+        if (prefs == null) {
+            lastErrorGlobal = "Secure storage is unavailable; credentials are valid for this session only."
+            return
+        }
+        try {
+            val json = JSONObject()
+                .put("username", creds.username)
+                .put("password", creds.password)
+                .put("token", creds.token)
+                .toString()
+            prefs.edit().putString(KEY_CREDS, encrypt(json)).apply()
+            // A previous transient storage failure is resolved; keep a
+            // decrypt warning (if any) so the user knows credentials changed.
+            if (lastErrorGlobal?.startsWith("Secure storage") == true) lastErrorGlobal = null
+        } catch (t: Throwable) {
+            Log.e(TAG, "secure credential save failed", t)
+            lastErrorGlobal = "Secure storage unavailable (${t.javaClass.simpleName}: ${t.message}); " +
+                "credentials are valid for this session only."
+        }
     }
 
     /** Generate + persist new credentials. Returns them for display/auth. */
-    fun regenerateCredentials(): Credentials {
+    fun regenerateCredentials(): Credentials = synchronized(credentialLock) {
         val fresh = generateCredentials()
-        saveCredentials(fresh)
-        return fresh
+        memoryCache = fresh
+        persistLocked(fresh)
+        fresh
     }
 
-    fun loadSettings(): Settings = Settings(
-        gatewayEnabled = plainPrefs.getBoolean("gateway_enabled", true),
-        serviceWanted = plainPrefs.getBoolean("service_wanted", false),
-        deviceName = plainPrefs.getString("device_name", null) ?: defaultDeviceName(),
-        port = plainPrefs.getInt("port", 8080),
-        tlsEnabled = plainPrefs.getBoolean("tls_enabled", true),
-        logBodies = plainPrefs.getBoolean("log_bodies", false),
-        rateLimitPerMin = plainPrefs.getInt("rate_limit_per_min", 300),
-    )
+    fun loadSettings(): Settings {
+        val p = plainPrefs
+        fun bool(key: String, default: Boolean): Boolean =
+            try { p?.getBoolean(key, default) ?: default } catch (_: Throwable) { default }
+        fun int(key: String, default: Int): Int =
+            try { p?.getInt(key, default) ?: default } catch (_: Throwable) { default }
+        val storedName = try { p?.getString("device_name", null) } catch (_: Throwable) { null }
+        return Settings(
+            gatewayEnabled = bool("gateway_enabled", true),
+            serviceWanted = bool("service_wanted", false),
+            deviceName = if (storedName.isNullOrBlank()) defaultDeviceName() else storedName,
+            port = int("port", 8080).let { if (it in 1024..65535) it else 8080 },
+            tlsEnabled = bool("tls_enabled", true),
+            logBodies = bool("log_bodies", false),
+            rateLimitPerMin = int("rate_limit_per_min", 300),
+        )
+    }
 
     fun saveSettings(settings: Settings) {
-        plainPrefs.edit()
-            .putBoolean("gateway_enabled", settings.gatewayEnabled)
-            .putBoolean("service_wanted", settings.serviceWanted)
-            .putString("device_name", settings.deviceName)
-            .putInt("port", settings.port)
-            .putBoolean("tls_enabled", settings.tlsEnabled)
-            .putBoolean("log_bodies", settings.logBodies)
-            .putInt("rate_limit_per_min", settings.rateLimitPerMin)
-            .apply()
+        val p = plainPrefs ?: return
+        try {
+            p.edit()
+                .putBoolean("gateway_enabled", settings.gatewayEnabled)
+                .putBoolean("service_wanted", settings.serviceWanted)
+                .putString("device_name", settings.deviceName)
+                .putInt("port", settings.port)
+                .putBoolean("tls_enabled", settings.tlsEnabled)
+                .putBoolean("log_bodies", settings.logBodies)
+                .putInt("rate_limit_per_min", settings.rateLimitPerMin)
+                .apply()
+        } catch (t: Throwable) {
+            Log.w(TAG, "could not save settings", t)
+        }
     }
 
     fun updateSettings(transform: (Settings) -> Settings) {
@@ -111,34 +173,42 @@ class CredentialStore(context: Context) {
 
     /** Per-interface toggles, keyed by interface name. */
     fun ifacePrefs(): MutableMap<String, Pair<Boolean, Boolean>> {
-        val raw = plainPrefs.getString("iface_prefs", null) ?: return mutableMapOf()
         val out = mutableMapOf<String, Pair<Boolean, Boolean>>()
+        val raw = try { plainPrefs?.getString("iface_prefs", null) } catch (_: Throwable) { null } ?: return out
         try {
             val obj = JSONObject(raw)
             for (name in obj.keys()) {
                 val v = obj.getJSONObject(name)
                 out[name] = v.optBoolean("api", false) to v.optBoolean("discovery", false)
             }
-        } catch (_: Exception) {
+        } catch (_: Throwable) {
         }
         return out
     }
 
     fun saveIfacePrefs(prefs: Map<String, Pair<Boolean, Boolean>>) {
-        val obj = JSONObject()
-        for ((k, v) in prefs) {
-            obj.put(k, JSONObject().put("api", v.first).put("discovery", v.second))
+        val p = plainPrefs ?: return
+        try {
+            val obj = JSONObject()
+            for ((k, v) in prefs) {
+                obj.put(k, JSONObject().put("api", v.first).put("discovery", v.second))
+            }
+            p.edit().putString("iface_prefs", obj.toString()).apply()
+        } catch (t: Throwable) {
+            Log.w(TAG, "could not save interface preferences", t)
         }
-        plainPrefs.edit().putString("iface_prefs", obj.toString()).apply()
     }
 
     // ------------------------------------------------------------- crypto
 
     private fun masterKey(): SecretKey {
-        val ks = KeyStore.getInstance(KeyStore.getDefaultType())
+        // Always use the AndroidKeyStore provider explicitly. (KeyStore.getDefaultType()
+        // returns "jks"/"pkcs12" on some Android versions, which cannot see
+        // AndroidKeyStore entries and would regenerate/overwrite the key.)
+        val ks = KeyStore.getInstance(ANDROID_KEYSTORE)
         ks.load(null)
         (ks.getEntry(KEY_ALIAS, null) as? KeyStore.SecretKeyEntry)?.let { return it.secretKey }
-        val gen = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore")
+        val gen = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, ANDROID_KEYSTORE)
         val spec = KeyGenParameterSpec.Builder(
             KEY_ALIAS,
             KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT
@@ -161,6 +231,7 @@ class CredentialStore(context: Context) {
 
     private fun decrypt(blob: String): String {
         val raw = Base64.decode(blob, Base64.NO_WRAP)
+        require(raw.size > 12) { "credential blob too short" }
         val iv = raw.copyOfRange(0, 12)
         val ct = raw.copyOfRange(12, raw.size)
         val cipher = Cipher.getInstance(TRANSFORMATION)
@@ -174,7 +245,20 @@ class CredentialStore(context: Context) {
         private const val PREFS_PLAIN = "smsgateway_prefs"
         private const val KEY_CREDS = "credentials_v1"
         private const val KEY_ALIAS = "smsgateway_master_v1"
+        private const val ANDROID_KEYSTORE = "AndroidKeyStore"
         private const val TRANSFORMATION = "AES/GCM/NoPadding"
+
+        /**
+         * Process-wide copy so the Activity, Service and receivers agree on the
+         * same credentials even if secure persistence failed at runtime.
+         */
+        private val credentialLock = Any()
+
+        @Volatile
+        private var memoryCache: Credentials? = null
+
+        @Volatile
+        private var lastErrorGlobal: String? = null
 
         fun defaultDeviceName(): String {
             val model = android.os.Build.MODEL ?: "sms-gateway"

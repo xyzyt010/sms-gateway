@@ -1,6 +1,6 @@
 [package]
 name = "smsgateway-core"
-version = "1.0.0"
+version = "1.0.1"
 edition = "2021"
 rust-version = "1.75"
 description = "Fully local Android SMS Gateway core: authenticated LAN HTTP(S) API, per-interface binding, discovery, message store. No cloud, no telemetry."

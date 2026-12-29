@@ -1,12 +1,22 @@
 //! Hand-rolled JNI bridge (no `jni` crate — zero extra dependencies, fully
-//! auditable). Only the string functions we need are resolved from the
-//! JNIEnv table; slot indices were verified against the JDK 17 `jni.h`
-//! JNINativeInterface_ layout (GetVersion=3, FindClass=5, NewStringUTF=166,
-//! GetStringUTFLength=167, GetStringUTFChars=168, ReleaseStringUTFChars=169).
+//! auditable). Only the string functions we need are resolved from the JNIEnv
+//! function table.
+//!
+//! IMPORTANT: the table starts with FOUR reserved slots (indices 0..=3), so
+//! GetVersion=4, FindClass=6, NewStringUTF=167, GetStringUTFLength=168,
+//! GetStringUTFChars=169, ReleaseStringUTFChars=170. These indices are
+//! identical in the Android NDK `jni.h` and the desktop JDK `jni.h` (checked
+//! against both headers with offsetof static asserts), and `mod tests` below exercises the exact
+//! slots through a mock function table. (An earlier revision started counting
+//! at 3 and used 166/168/169 — off by one — which called ReleaseStringChars
+//! instead of NewStringUTF and crashed the app on launch. Do not "simplify"
+//! these constants.)
 //!
 //! Kotlin side: `net.localgateway.bridge.NativeBridge` in `libsmsgateway.so`.
 //! All payloads crossing this boundary are JSON strings. Every export is
 //! wrapped in catch_unwind so a Rust panic can never abort the Android VM.
+//! This module is compiled on the host too so `scripts/test-jni.sh` can run
+//! the real exports against a desktop JVM.
 
 use crate::model::{CoreConfig, NetInterface, SimInfo};
 use crate::Gateway;
@@ -19,9 +29,9 @@ use std::sync::{Mutex, OnceLock};
 type JString = *mut c_void;
 type JNIEnvPtr = *mut *const usize;
 
-const SLOT_NEW_STRING_UTF: usize = 166;
-const SLOT_GET_STRING_UTF_CHARS: usize = 168;
-const SLOT_RELEASE_STRING_UTF_CHARS: usize = 169;
+const SLOT_NEW_STRING_UTF: usize = 167;
+const SLOT_GET_STRING_UTF_CHARS: usize = 169;
+const SLOT_RELEASE_STRING_UTF_CHARS: usize = 170;
 
 static GATEWAY: OnceLock<Mutex<Option<Gateway>>> = OnceLock::new();
 
@@ -246,6 +256,118 @@ pub extern "system" fn Java_net_localgateway_bridge_NativeBridge_nativeOnSmsRece
     match out {
         Ok(Some(id)) => unsafe { string_to_jstring(env, &id) },
         _ => std::ptr::null_mut(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    //! Guards the hand-written JNIEnv table indices without needing a JVM.
+    //! A fake function table puts sentinels at the real JNI slots (167/169/170)
+    //! and a "wrong slot called" stub everywhere else. If an index is wrong,
+    //! the test fails instead of the VM segfaulting.
+
+    use super::*;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    const TABLE_LEN: usize = 256;
+    const SENTINEL_JSTRING: JString = 0x1234 as JString;
+
+    static NEW_STRING_UTF_CALLS: AtomicUsize = AtomicUsize::new(0);
+    static GET_UTF_CHARS_CALLS: AtomicUsize = AtomicUsize::new(0);
+    static RELEASE_UTF_CHARS_CALLS: AtomicUsize = AtomicUsize::new(0);
+    static WRONG_SLOT_CALLS: AtomicUsize = AtomicUsize::new(0);
+    static NEW_STRING_ARG: AtomicBool = AtomicBool::new(false);
+
+    const FAKE_UTF: &[u8] = b"jni-table-ok\0";
+
+    unsafe extern "system" fn fake_new_string_utf(_env: JNIEnvPtr, utf: *const c_char) -> JString {
+        NEW_STRING_UTF_CALLS.fetch_add(1, Ordering::SeqCst);
+        let ok = !utf.is_null() && CStr::from_ptr(utf).to_bytes() == b"hello";
+        NEW_STRING_ARG.store(ok, Ordering::SeqCst);
+        SENTINEL_JSTRING
+    }
+
+    unsafe extern "system" fn fake_get_utf_chars(
+        _env: JNIEnvPtr,
+        _js: JString,
+        _is_copy: *mut u8,
+    ) -> *const c_char {
+        GET_UTF_CHARS_CALLS.fetch_add(1, Ordering::SeqCst);
+        FAKE_UTF.as_ptr() as *const c_char
+    }
+
+    unsafe extern "system" fn fake_release_utf_chars(
+        _env: JNIEnvPtr,
+        _js: JString,
+        _utf: *const c_char,
+    ) {
+        RELEASE_UTF_CHARS_CALLS.fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// Covers all wrong arities: returns null/0 and records that a slot other
+    /// than the three string functions was invoked.
+    unsafe extern "system" fn wrong_slot(_env: JNIEnvPtr, _a: usize, _b: usize) -> usize {
+        WRONG_SLOT_CALLS.fetch_add(1, Ordering::SeqCst);
+        0
+    }
+
+    fn fake_table() -> Vec<usize> {
+        let mut table = vec![wrong_slot as *const () as usize; TABLE_LEN];
+        table[SLOT_NEW_STRING_UTF] = fake_new_string_utf as *const () as usize;
+        table[SLOT_GET_STRING_UTF_CHARS] = fake_get_utf_chars as *const () as usize;
+        table[SLOT_RELEASE_STRING_UTF_CHARS] = fake_release_utf_chars as *const () as usize;
+        table
+    }
+
+    /// JNIEnv* is a pointer to a slot that holds the function-table pointer,
+    /// which is how the JVM passes `env` into a native method.
+    fn env_for(table: &[usize]) -> JNIEnvPtr {
+        let table_ptr: *const usize = table.as_ptr();
+        // Leak a tiny pointer-sized box so the returned env stays valid while
+        // the caller still owns `table`; tests are short-lived processes.
+        Box::leak(Box::new(table_ptr)) as *const *const usize as JNIEnvPtr
+    }
+
+    #[test]
+    fn jni_table_indices_are_standard_jni_layout() {
+        // Values from jni.h (both NDK and OpenJDK). See module docs.
+        assert_eq!(SLOT_NEW_STRING_UTF, 167);
+        assert_eq!(SLOT_GET_STRING_UTF_CHARS, 169);
+        assert_eq!(SLOT_RELEASE_STRING_UTF_CHARS, 170);
+    }
+
+    #[test]
+    fn string_conversion_uses_the_correct_jni_slots() {
+        NEW_STRING_UTF_CALLS.store(0, Ordering::SeqCst);
+        GET_UTF_CHARS_CALLS.store(0, Ordering::SeqCst);
+        RELEASE_UTF_CHARS_CALLS.store(0, Ordering::SeqCst);
+        WRONG_SLOT_CALLS.store(0, Ordering::SeqCst);
+        NEW_STRING_ARG.store(false, Ordering::SeqCst);
+
+        let table = fake_table();
+        let env = env_for(&table);
+
+        let js = unsafe { string_to_jstring(env, "hello") };
+        assert_eq!(js, SENTINEL_JSTRING);
+        assert_eq!(NEW_STRING_UTF_CALLS.load(Ordering::SeqCst), 1);
+        assert!(NEW_STRING_ARG.load(Ordering::SeqCst), "UTF bytes not passed through");
+        assert_eq!(WRONG_SLOT_CALLS.load(Ordering::SeqCst), 0);
+
+        let s = unsafe { jstring_to_string(env, js) };
+        assert_eq!(s, "jni-table-ok");
+        assert_eq!(GET_UTF_CHARS_CALLS.load(Ordering::SeqCst), 1);
+        assert_eq!(RELEASE_UTF_CHARS_CALLS.load(Ordering::SeqCst), 1);
+        assert_eq!(WRONG_SLOT_CALLS.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn null_inputs_are_handled_without_touching_the_table() {
+        WRONG_SLOT_CALLS.store(0, Ordering::SeqCst);
+        let table = fake_table();
+        let env = env_for(&table);
+        assert_eq!(unsafe { jstring_to_string(env, std::ptr::null_mut()) }, "");
+        assert!(unsafe { string_to_jstring(std::ptr::null_mut(), "x") }.is_null());
+        assert_eq!(WRONG_SLOT_CALLS.load(Ordering::SeqCst), 0);
     }
 }
 
