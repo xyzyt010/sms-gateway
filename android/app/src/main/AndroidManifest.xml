@@ -1,0 +1,102 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  Fully local SMS Gateway.
+  INTERNET is declared only so the app may open listening sockets on LAN /
+  VPN interfaces (Android requires it for socket creation, including purely
+  local ones). The app contains no code that connects to the internet, no
+  analytics/telemetry/crash-reporting and no third-party SDK. See
+  docs/SECURITY.md and the in-app Transparency page.
+-->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+    <uses-feature android:name="android.hardware.telephony" android:required="false" />
+
+    <!-- SMS -->
+    <uses-permission android:name="android.permission.RECEIVE_SMS" />
+    <uses-permission android:name="android.permission.SEND_SMS" />
+    <!-- SIM / subscription info for dual-SIM selection -->
+    <uses-permission android:name="android.permission.READ_PHONE_STATE" />
+    <!-- Notifications for the foreground-service status notification -->
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <!-- Restart after reboot (only starts the service the user enabled) -->
+    <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
+    <!-- Keep CPU awake briefly while handling an SMS / sending -->
+    <uses-permission android:name="android.permission.WAKE_LOCK" />
+    <!-- Interface discovery (reading addresses is enough; no routing changes) -->
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+    <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
+    <!-- mDNS reception on Wi-Fi networks that require a multicast lock -->
+    <uses-permission android:name="android.permission.CHANGE_WIFI_MULTICAST_STATE" />
+    <!-- Foreground service (Android 14 specialUse type, see service below) -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
+    <!-- Required by Android to create ANY socket, including LAN-only listeners.
+         No outbound internet connections are ever made by this app. -->
+    <uses-permission android:name="android.permission.INTERNET" />
+
+    <application
+        android:name=".SmsGatewayApp"
+        android:allowBackup="false"
+        android:icon="@mipmap/ic_launcher"
+        android:label="@string/app_name"
+        android:supportsRtl="true"
+        android:theme="@style/AppTheme"
+        android:usesCleartextTraffic="false">
+
+        <activity
+            android:name=".MainActivity"
+            android:exported="true"
+            android:theme="@style/AppTheme">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+
+        <!--
+          Foreground service hosting the Rust gateway core.
+          type=specialUse: the service exists to receive SMS and serve a
+          local API continuously, which does not map to a stock type.
+          PROPERTY_SPECIAL_USE_FGS_SUBTYPE is required on Android 14+.
+        -->
+        <service
+            android:name=".GatewayService"
+            android:exported="false"
+            android:foregroundServiceType="specialUse">
+            <property
+                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="Local SMS gateway: receives SMS via telephony broadcasts and serves an authenticated local-network API to the device owner's own clients. No cloud access." />
+        </service>
+
+        <!-- Incoming SMS (system broadcast; cannot be received any other way
+             without becoming the default SMS app). -->
+        <receiver
+            android:name=".SmsReceiver"
+            android:exported="true"
+            android:permission="android.permission.BROADCAST_SMS">
+            <intent-filter android:priority="999">
+                <action android:name="android.provider.Telephony.SMS_RECEIVED" />
+            </intent-filter>
+        </receiver>
+
+        <!-- Notification "Stop" action (only our own PendingIntent targets it). -->
+        <receiver
+            android:name=".StopActionReceiver"
+            android:exported="false">
+            <intent-filter>
+                <action android:name="net.localgateway.action.STOP_GATEWAY" />
+            </intent-filter>
+        </receiver>
+
+        <!-- Restart after reboot / app update, if the user enabled auto-start. -->
+        <receiver
+            android:name=".BootReceiver"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.BOOT_COMPLETED" />
+                <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
+                <action android:name="android.intent.action.QUICKBOOT_POWERON" />
+            </intent-filter>
+        </receiver>
+    </application>
+</manifest>

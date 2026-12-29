@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Simple message-bubble glyph drawn as a vector (no external assets). -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp" android:height="108dp"
+    android:viewportWidth="108" android:viewportHeight="108">
+    <path android:fillColor="#FFFFFF"
+        android:pathData="M22,28 L86,28 Q94,28 94,36 L94,68 Q94,76 86,76 L44,76 L28,92 L28,76 Q22,76 22,68 L22,36 Q22,28 30,28 Z" />
+    <path android:fillColor="#1B5E20"
+        android:pathData="M32,40 L84,40 L84,46 L32,46 Z M32,52 L70,52 L70,58 L32,58 Z M32,64 L58,64 L58,70 L32,70 Z" />
+</vector>

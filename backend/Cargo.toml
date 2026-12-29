@@ -1,0 +1,45 @@
+[package]
+name = "smsgateway-core"
+version = "1.0.0"
+edition = "2021"
+rust-version = "1.75"
+description = "Fully local Android SMS Gateway core: authenticated LAN HTTP(S) API, per-interface binding, discovery, message store. No cloud, no telemetry."
+license = "MIT OR Apache-2.0"
+publish = false
+
+[features]
+default = ["tls"]
+tls = ["dep:rustls", "dep:rcgen", "dep:rustls-pemfile"]
+# Developer simulation: enables POST /api/v1/dev/inject-sms and auto-completes
+# outbound messages as "sent". NEVER enable in production Android builds.
+simulate = []
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+rand = "0.8"
+sha2 = "0.10"
+hex = "0.4"
+socket2 = "0.5"
+
+rustls = { version = "0.23", features = ["ring", "std", "tls12"], optional = true, default-features = false }
+rcgen = { version = "0.13", optional = true }
+rustls-pemfile = { version = "2", optional = true }
+
+[dev-dependencies]
+# Integration tests use only std + the crate itself (raw TCP HTTP) to keep the
+# dependency tree minimal and auditable.
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+# NOTE: panic must stay "unwind" so the JNI boundary can catch_unwind.
+
+[lib]
+name = "smsgateway_core"
+crate-type = ["rlib", "cdylib"]
+
+[[bin]]
+name = "smsgateway"
+path = "src/main.rs"

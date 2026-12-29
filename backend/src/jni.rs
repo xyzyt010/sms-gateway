@@ -1,0 +1,343 @@
+//! Hand-rolled JNI bridge (no `jni` crate — zero extra dependencies, fully
+//! auditable). Only the string functions we need are resolved from the
+//! JNIEnv table; slot indices were verified against the JDK 17 `jni.h`
+//! JNINativeInterface_ layout (GetVersion=3, FindClass=5, NewStringUTF=166,
+//! GetStringUTFLength=167, GetStringUTFChars=168, ReleaseStringUTFChars=169).
+//!
+//! Kotlin side: `net.localgateway.bridge.NativeBridge` in `libsmsgateway.so`.
+//! All payloads crossing this boundary are JSON strings. Every export is
+//! wrapped in catch_unwind so a Rust panic can never abort the Android VM.
+
+use crate::model::{CoreConfig, NetInterface, SimInfo};
+use crate::Gateway;
+use std::ffi::{CStr, CString};
+use std::os::raw::{c_char, c_void};
+use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::path::PathBuf;
+use std::sync::{Mutex, OnceLock};
+
+type JString = *mut c_void;
+type JNIEnvPtr = *mut *const usize;
+
+const SLOT_NEW_STRING_UTF: usize = 166;
+const SLOT_GET_STRING_UTF_CHARS: usize = 168;
+const SLOT_RELEASE_STRING_UTF_CHARS: usize = 169;
+
+static GATEWAY: OnceLock<Mutex<Option<Gateway>>> = OnceLock::new();
+
+fn gateway_slot() -> &'static Mutex<Option<Gateway>> {
+    GATEWAY.get_or_init(|| Mutex::new(None))
+}
+
+unsafe fn table(env: JNIEnvPtr) -> *const usize {
+    *env
+}
+
+unsafe fn jstring_to_string(env: JNIEnvPtr, js: JString) -> String {
+    if js.is_null() || env.is_null() {
+        return String::new();
+    }
+    let t = table(env);
+    type GetChars = unsafe extern "system" fn(JNIEnvPtr, JString, *mut u8) -> *const c_char;
+    let get: GetChars = std::mem::transmute(*t.add(SLOT_GET_STRING_UTF_CHARS));
+    let ptr = get(env, js, std::ptr::null_mut());
+    if ptr.is_null() {
+        return String::new();
+    }
+    let s = CStr::from_ptr(ptr).to_string_lossy().into_owned();
+    type Release = unsafe extern "system" fn(JNIEnvPtr, JString, *const c_char);
+    let rel: Release = std::mem::transmute(*t.add(SLOT_RELEASE_STRING_UTF_CHARS));
+    rel(env, js, ptr);
+    s
+}
+
+unsafe fn string_to_jstring(env: JNIEnvPtr, s: &str) -> JString {
+    if env.is_null() {
+        return std::ptr::null_mut();
+    }
+    let t = table(env);
+    let c = match CString::new(s) {
+        Ok(c) => c,
+        Err(_) => match CString::new(s.replace('\0', "")) {
+            Ok(c) => c,
+            Err(_) => return std::ptr::null_mut(),
+        },
+    };
+    type NewStr = unsafe extern "system" fn(JNIEnvPtr, *const c_char) -> JString;
+    let newf: NewStr = std::mem::transmute(*t.add(SLOT_NEW_STRING_UTF));
+    newf(env, c.as_ptr())
+}
+
+fn with_gateway<R>(f: impl FnOnce(&Gateway) -> R) -> Option<R> {
+    let slot = gateway_slot().lock().ok()?;
+    slot.as_ref().map(f)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_net_localgateway_bridge_NativeBridge_nativeVersion(
+    env: JNIEnvPtr,
+    _this: *mut c_void,
+) -> JString {
+    unsafe { string_to_jstring(env, crate::model::API_VERSION) }
+}
+
+/// config_json: CoreConfig fields + "dataDir". Returns 0 on success.
+#[no_mangle]
+pub extern "system" fn Java_net_localgateway_bridge_NativeBridge_nativeStart(
+    env: JNIEnvPtr,
+    _this: *mut c_void,
+    config_json: JString,
+) -> i32 {
+    let result = catch_unwind(AssertUnwindSafe(|| -> Result<(), String> {
+        let text = unsafe { jstring_to_string(env, config_json) };
+        let cfg: CoreConfig = serde_json::from_str(&text).map_err(|e| format!("bad config json: {e}"))?;
+        let data_dir = if cfg.data_dir.is_empty() {
+            PathBuf::new()
+        } else {
+            PathBuf::from(&cfg.data_dir)
+        };
+        let gw = Gateway::new(cfg, data_dir);
+        // Stop any previous instance first.
+        {
+            let mut slot = gateway_slot().lock().map_err(|_| "lock poisoned".to_string())?;
+            if let Some(old) = slot.take() {
+                old.stop();
+            }
+            *slot = Some(gw);
+        }
+        match with_gateway(|g| g.start()) {
+            Some(Ok(())) => Ok(()),
+            Some(Err(e)) => Err(format!("start failed: {e}")),
+            None => Err("gateway missing".to_string()),
+        }
+    }));
+    match result {
+        Ok(Ok(())) => 0,
+        Ok(Err(e)) => {
+            eprintln!("smsgateway nativeStart error: {e}");
+            -1
+        }
+        Err(_) => -1,
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_net_localgateway_bridge_NativeBridge_nativeStop(
+    _env: JNIEnvPtr,
+    _this: *mut c_void,
+) -> i32 {
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        if let Ok(mut slot) = gateway_slot().lock() {
+            if let Some(gw) = slot.take() {
+                gw.stop();
+            }
+        }
+    }));
+    0
+}
+
+#[no_mangle]
+pub extern "system" fn Java_net_localgateway_bridge_NativeBridge_nativeIsRunning(
+    _env: JNIEnvPtr,
+    _this: *mut c_void,
+) -> u8 {
+    with_gateway(|g| g.is_running() as u8).unwrap_or(0)
+}
+
+/// json array string of NetInterface objects.
+#[no_mangle]
+pub extern "system" fn Java_net_localgateway_bridge_NativeBridge_nativeSetInterfaces(
+    env: JNIEnvPtr,
+    _this: *mut c_void,
+    json: JString,
+) -> i32 {
+    let text = unsafe { jstring_to_string(env, json) };
+    let parsed = catch_unwind(AssertUnwindSafe(|| -> Result<(), String> {
+        let ifaces: Vec<NetInterface> = serde_json::from_str(&text).map_err(|e| e.to_string())?;
+        with_gateway(|g| g.set_interfaces(ifaces)).ok_or("not running".to_string())?;
+        Ok(())
+    }));
+    match parsed {
+        Ok(Ok(())) => 0,
+        _ => -1,
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_net_localgateway_bridge_NativeBridge_nativeSetSims(
+    env: JNIEnvPtr,
+    _this: *mut c_void,
+    json: JString,
+) -> i32 {
+    let text = unsafe { jstring_to_string(env, json) };
+    let parsed = catch_unwind(AssertUnwindSafe(|| -> Result<(), String> {
+        let sims: Vec<SimInfo> = serde_json::from_str(&text).map_err(|e| e.to_string())?;
+        with_gateway(|g| g.set_sims(sims)).ok_or("not running".to_string())?;
+        Ok(())
+    }));
+    match parsed {
+        Ok(Ok(())) => 0,
+        _ => -1,
+    }
+}
+
+/// json: {"username":..,"password":..,"token":..}
+#[no_mangle]
+pub extern "system" fn Java_net_localgateway_bridge_NativeBridge_nativeUpdateCredentials(
+    env: JNIEnvPtr,
+    _this: *mut c_void,
+    json: JString,
+) -> i32 {
+    let text = unsafe { jstring_to_string(env, json) };
+    let parsed = catch_unwind(AssertUnwindSafe(|| -> Result<(), String> {
+        let v: serde_json::Value = serde_json::from_str(&text).map_err(|e| e.to_string())?;
+        let u = v["username"].as_str().unwrap_or("").to_string();
+        let p = v["password"].as_str().unwrap_or("").to_string();
+        let t = v["token"].as_str().unwrap_or("").to_string();
+        with_gateway(|g| g.update_credentials(u, p, t)).ok_or("not running".to_string())?;
+        Ok(())
+    }));
+    match parsed {
+        Ok(Ok(())) => 0,
+        _ => -1,
+    }
+}
+
+/// json: {"port":N,"tlsEnabled":bool} — either may be omitted.
+#[no_mangle]
+pub extern "system" fn Java_net_localgateway_bridge_NativeBridge_nativeUpdateRuntimeOptions(
+    env: JNIEnvPtr,
+    _this: *mut c_void,
+    json: JString,
+) -> i32 {
+    let text = unsafe { jstring_to_string(env, json) };
+    let parsed = catch_unwind(AssertUnwindSafe(|| -> Result<(), String> {
+        let v: serde_json::Value = serde_json::from_str(&text).map_err(|e| e.to_string())?;
+        let port = v["port"].as_u64().and_then(|n| u16::try_from(n).ok());
+        let tls = v["tlsEnabled"].as_bool();
+        with_gateway(|g| g.apply_runtime_options(port, tls)).ok_or("not running".to_string())?;
+        Ok(())
+    }));
+    match parsed {
+        Ok(Ok(())) => 0,
+        _ => -1,
+    }
+}
+
+/// json: {"sender":..,"body":..,"simSlot":N,"subscriptionId":N,"carrier":..,"timestampMs":N}
+/// Returns the stored message id as a Java string, or null when not running.
+#[no_mangle]
+pub extern "system" fn Java_net_localgateway_bridge_NativeBridge_nativeOnSmsReceived(
+    env: JNIEnvPtr,
+    _this: *mut c_void,
+    json: JString,
+) -> JString {
+    let text = unsafe { jstring_to_string(env, json) };
+    let out = catch_unwind(AssertUnwindSafe(|| -> Option<String> {
+        let v: serde_json::Value = serde_json::from_str(&text).ok()?;
+        let sender = v["sender"].as_str().unwrap_or("").to_string();
+        let body = v["body"].as_str().or_else(|| v["message"].as_str()).unwrap_or("").to_string();
+        let sim_slot = v["simSlot"].as_i64();
+        let sub_id = v["subscriptionId"].as_i64();
+        let carrier = v["carrier"].as_str().map(|s| s.to_string());
+        let ts = v["timestampMs"].as_i64().unwrap_or(0);
+        with_gateway(|g| g.on_sms_inbound(&sender, &body, sim_slot, sub_id, carrier, ts))
+    }));
+    match out {
+        Ok(Some(id)) => unsafe { string_to_jstring(env, &id) },
+        _ => std::ptr::null_mut(),
+    }
+}
+
+/// Returns JSON array of queued outbound messages for the Kotlin poller.
+#[no_mangle]
+pub extern "system" fn Java_net_localgateway_bridge_NativeBridge_nativeTakeOutbound(
+    env: JNIEnvPtr,
+    _this: *mut c_void,
+) -> JString {
+    let out = catch_unwind(AssertUnwindSafe(|| -> String {
+        match with_gateway(|g| g.take_outbound()) {
+            Some(msgs) => serde_json::to_string(&msgs).unwrap_or_else(|_| "[]".to_string()),
+            None => "[]".to_string(),
+        }
+    }));
+    let text = out.unwrap_or_else(|_| "[]".to_string());
+    unsafe { string_to_jstring(env, &text) }
+}
+
+/// status: "sending" | "sent" | "delivered" | "failed"; resultCode is the
+/// Android SmsManager result (RESULT_OK = -1).
+#[no_mangle]
+pub extern "system" fn Java_net_localgateway_bridge_NativeBridge_nativeReportOutbound(
+    env: JNIEnvPtr,
+    _this: *mut c_void,
+    id: JString,
+    status: JString,
+    result_code: i32,
+    detail: JString,
+) -> i32 {
+    let id_s = unsafe { jstring_to_string(env, id) };
+    let status_s = unsafe { jstring_to_string(env, status) };
+    let detail_s = unsafe { jstring_to_string(env, detail) };
+    let r = catch_unwind(AssertUnwindSafe(|| {
+        with_gateway(|g| {
+            g.report_outbound(&id_s, &status_s, result_code as i64, &detail_s);
+            0
+        })
+        .unwrap_or(-1)
+    }));
+    r.unwrap_or(-1)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_net_localgateway_bridge_NativeBridge_nativeStatusJson(
+    env: JNIEnvPtr,
+    _this: *mut c_void,
+) -> JString {
+    let text = catch_unwind(AssertUnwindSafe(|| -> String {
+        match with_gateway(|g| g.status_json()) {
+            Some(v) => v.to_string(),
+            None => "{\"running\":false}".to_string(),
+        }
+    }))
+    .unwrap_or_else(|_| "{\"running\":false}".to_string());
+    unsafe { string_to_jstring(env, &text) }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_net_localgateway_bridge_NativeBridge_nativeLogTail(
+    env: JNIEnvPtr,
+    _this: *mut c_void,
+    limit: i32,
+) -> JString {
+    let text = catch_unwind(AssertUnwindSafe(|| -> String {
+        match with_gateway(|g| g.store().logger.tail(limit.max(1) as usize)) {
+            Some(lines) => serde_json::to_string(&lines).unwrap_or_else(|_| "[]".to_string()),
+            None => "[]".to_string(),
+        }
+    }))
+    .unwrap_or_else(|_| "[]".to_string());
+    unsafe { string_to_jstring(env, &text) }
+}
+
+/// Convenience for the Kotlin UI: messages page as JSON
+/// (same shape as GET /api/v1/messages).
+#[no_mangle]
+pub extern "system" fn Java_net_localgateway_bridge_NativeBridge_nativeListMessages(
+    env: JNIEnvPtr,
+    _this: *mut c_void,
+    limit: i32,
+    offset: i32,
+) -> JString {
+    let text = catch_unwind(AssertUnwindSafe(|| -> String {
+        match with_gateway(|g| {
+            let (msgs, total) = g.store().list_messages(limit.max(1) as usize, offset.max(0) as usize, None, None, None, None, None);
+            serde_json::json!({"messages": msgs, "total": total}).to_string()
+        }) {
+            Some(s) => s,
+            None => "{\"messages\":[],\"total\":0}".to_string(),
+        }
+    }))
+    .unwrap_or_else(|_| "{\"messages\":[],\"total\":0}".to_string());
+    unsafe { string_to_jstring(env, &text) }
+}

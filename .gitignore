@@ -1,0 +1,19 @@
+# Toolchains/build intermediates (downloaded locally, not source)
+toolchain/
+backend/target/
+android/.gradle/
+android/local.properties
+android/app/build/
+android/build/
+dist/*.apk.idsig
+
+# Signing material — never commit
+android/keystore.properties
+android/release.keystore
+*.keystore
+!*.example
+
+# Local SDK/NDK homes if you set them up inside the repo
+sdk/
+ndk/
+dist/

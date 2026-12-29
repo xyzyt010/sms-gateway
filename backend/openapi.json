@@ -1,0 +1,148 @@
+{
+  "openapi": "3.0.3",
+  "info": {
+    "title": "SMS Gateway (fully local)",
+    "version": "1.0.0",
+    "description": "Local-only SMS gateway running on the Android device itself. No cloud, relay, account or internet connection is involved. All endpoints except GET /api/v1/health require HTTP Basic auth (username/password shown in the app) or a Bearer token. Base URLs are shown per enabled network interface in the app (e.g. https://192.168.1.50:8080). TLS uses a locally generated self-signed certificate; pin or accept its SHA-256 fingerprint (GET /api/v1/status)."
+  },
+  "servers": [
+    {"url": "https://192.168.1.50:8080", "description": "Example Wi-Fi LAN address — use the address shown in the app for each enabled interface"},
+    {"url": "http://127.0.0.1:8080", "description": "Loopback (adb forward / same device)"}
+  ],
+  "security": [{"basicAuth": []}, {"bearerAuth": []}],
+  "paths": {
+    "/api/v1/health": {
+      "get": {
+        "summary": "Public health check (no sensitive data)",
+        "security": [],
+        "responses": {"200": {"description": "OK", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Health"}}}}}
+      }
+    },
+    "/api/v1/status": {
+      "get": {
+        "summary": "Server status, listeners, interfaces, counters",
+        "responses": {"200": {"description": "OK", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Status"}}}}, "401": {"$ref": "#/components/responses/Unauthorized"}}
+      }
+    },
+    "/api/v1/interfaces": {
+      "get": {
+        "summary": "Network interfaces and their API/discovery toggles",
+        "responses": {"200": {"description": "OK", "content": {"application/json": {"schema": {"type": "object", "properties": {"interfaces": {"type": "array", "items": {"$ref": "#/components/schemas/NetInterface"}}, "listeners": {"type": "array", "items": {"type": "string"}}}}}}}, "401": {"$ref": "#/components/responses/Unauthorized"}}
+      }
+    },
+    "/api/v1/config": {
+      "get": {
+        "summary": "Redacted configuration (never returns passwords or tokens)",
+        "responses": {"200": {"description": "OK"}, "401": {"$ref": "#/components/responses/Unauthorized"}}
+      }
+    },
+    "/api/v1/tls-cert": {
+      "get": {
+        "summary": "Self-signed certificate PEM + SHA-256 fingerprint (authenticated bootstrap for pinning)",
+        "responses": {"200": {"description": "OK", "content": {"application/json": {"schema": {"type": "object", "properties": {"cert_pem": {"type": "string"}, "fingerprint_sha256": {"type": "string"}}}}}}, "401": {"$ref": "#/components/responses/Unauthorized"}}
+      }
+    },
+    "/api/v1/diagnostics": {
+      "get": {
+        "summary": "Transparency view: listeners, auth counters, recent events, log tail",
+        "responses": {"200": {"description": "OK"}, "401": {"$ref": "#/components/responses/Unauthorized"}}
+      }
+    },
+    "/api/v1/messages": {
+      "get": {
+        "summary": "List messages (newest first) with pagination and filters",
+        "parameters": [
+          {"name": "limit", "in": "query", "schema": {"type": "integer", "default": 50}},
+          {"name": "offset", "in": "query", "schema": {"type": "integer", "default": 0}},
+          {"name": "sender", "in": "query", "schema": {"type": "string"}, "description": "Substring match on peer number"},
+          {"name": "direction", "in": "query", "schema": {"type": "string", "enum": ["in", "out"]}},
+          {"name": "status", "in": "query", "schema": {"type": "string", "enum": ["queued", "sending", "sent", "delivered", "failed", "received", "read"]}},
+          {"name": "sim", "in": "query", "schema": {"type": "integer"}, "description": "SIM slot index"},
+          {"name": "since", "in": "query", "schema": {"type": "integer"}, "description": "Epoch milliseconds lower bound"}
+        ],
+        "responses": {"200": {"description": "OK", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/MessageList"}}}}, "401": {"$ref": "#/components/responses/Unauthorized"}}
+      }
+    },
+    "/api/v1/messages/{id}": {
+      "get": {
+        "summary": "Get one message",
+        "parameters": [{"name": "id", "in": "path", "required": true, "schema": {"type": "string"}}],
+        "responses": {"200": {"description": "OK", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Message"}}}}, "404": {"description": "Not found"}, "401": {"$ref": "#/components/responses/Unauthorized"}}
+      }
+    },
+    "/api/v1/messages/{id}/status": {
+      "get": {
+        "summary": "Delivery status of one message",
+        "parameters": [{"name": "id", "in": "path", "required": true, "schema": {"type": "string"}}],
+        "responses": {"200": {"description": "OK"}, "404": {"description": "Not found"}, "401": {"$ref": "#/components/responses/Unauthorized"}}
+      }
+    },
+    "/api/v1/messages/{id}/read": {
+      "post": {
+        "summary": "Mark an inbound message as read",
+        "parameters": [{"name": "id", "in": "path", "required": true, "schema": {"type": "string"}}],
+        "responses": {"200": {"description": "OK"}, "401": {"$ref": "#/components/responses/Unauthorized"}}
+      }
+    },
+    "/api/v1/messages/stream": {
+      "get": {
+        "summary": "Server-Sent Events stream of message/event changes (requires auth)",
+        "responses": {"200": {"description": "SSE stream: data: {\"type\":\"event\",\"event\":{...},\"message\":{...}}", "content": {"text/event-stream": {}}}, "401": {"$ref": "#/components/responses/Unauthorized"}}
+      }
+    },
+    "/api/v1/messages/send": {
+      "post": {
+        "summary": "Queue an SMS for sending via the device SIM",
+        "requestBody": {"required": true, "content": {"application/json": {"schema": {"$ref": "#/components/schemas/SendRequest"}}}},
+        "responses": {
+          "202": {"description": "Queued", "content": {"application/json": {"schema": {"type": "object", "properties": {"id": {"type": "string"}, "status": {"type": "string"}, "to": {"type": "string"}, "sim_slot": {"type": "integer", "nullable": true}, "segments": {"type": "integer"}}}}}},
+          "400": {"description": "Invalid destination/body/sim"},
+          "401": {"$ref": "#/components/responses/Unauthorized"},
+          "429": {"description": "Rate limited"}
+        }
+      }
+    },
+    "/api/v1/sim": {
+      "get": {
+        "summary": "SIM information (slots, carriers, subscription ids)",
+        "responses": {"200": {"description": "OK"}, "401": {"$ref": "#/components/responses/Unauthorized"}}
+      }
+    },
+    "/api/v1/events": {
+      "get": {
+        "summary": "Audit/event history (API requests, auth failures, sends, network changes)",
+        "parameters": [
+          {"name": "limit", "in": "query", "schema": {"type": "integer", "default": 50}},
+          {"name": "offset", "in": "query", "schema": {"type": "integer", "default": 0}},
+          {"name": "since", "in": "query", "schema": {"type": "integer"}},
+          {"name": "type", "in": "query", "schema": {"type": "string"}, "description": "Substring filter on event type"}
+        ],
+        "responses": {"200": {"description": "OK"}, "401": {"$ref": "#/components/responses/Unauthorized"}}
+      }
+    },
+    "/api/v1/openapi.json": {
+      "get": {
+        "summary": "This OpenAPI document",
+        "responses": {"200": {"description": "OK", "content": {"application/json": {}}}, "401": {"$ref": "#/components/responses/Unauthorized"}}
+      }
+    }
+  },
+  "components": {
+    "securitySchemes": {
+      "basicAuth": {"type": "http", "scheme": "basic"},
+      "bearerAuth": {"type": "http", "scheme": "bearer"}
+    },
+    "responses": {
+      "Unauthorized": {"description": "Missing or invalid credentials", "content": {"application/json": {"schema": {"type": "object", "properties": {"error": {"type": "string"}}}}}}
+    },
+    "schemas": {
+      "Health": {"type": "object", "properties": {"status": {"type": "string"}, "service": {"type": "string"}, "version": {"type": "string"}, "device_name": {"type": "string"}, "scheme": {"type": "string"}, "auth_required": {"type": "boolean"}}},
+      "Status": {"type": "object", "properties": {"service": {"type": "string"}, "version": {"type": "string"}, "device_name": {"type": "string"}, "running": {"type": "boolean"}, "uptime_sec": {"type": "integer"}, "port": {"type": "integer"}, "scheme": {"type": "string"}, "tls_enabled": {"type": "boolean"}, "tls_fingerprint_sha256": {"type": "string", "nullable": true}, "auth_configured": {"type": "boolean"}, "listeners": {"type": "array", "items": {"type": "string"}}, "interfaces": {"type": "array", "items": {"$ref": "#/components/schemas/NetInterface"}}, "sims": {"type": "array", "items": {"$ref": "#/components/schemas/Sim"}}, "counts": {"type": "object"}, "offline_mode": {"type": "boolean"}}},
+      "NetInterface": {"type": "object", "properties": {"name": {"type": "string"}, "kind": {"type": "string", "enum": ["wifi", "ethernet", "vpn", "cellular", "loopback", "other"]}, "addresses": {"type": "array", "items": {"type": "string"}}, "is_active": {"type": "boolean"}, "is_vpn": {"type": "boolean"}, "api_enabled": {"type": "boolean"}, "discovery_enabled": {"type": "boolean"}}},
+      "Sim": {"type": "object", "properties": {"slot": {"type": "integer"}, "subscription_id": {"type": "integer"}, "carrier": {"type": "string"}, "state": {"type": "string"}}},
+      "Message": {"type": "object", "properties": {"id": {"type": "string"}, "direction": {"type": "string", "enum": ["in", "out"]}, "peer": {"type": "string"}, "body": {"type": "string"}, "status": {"type": "string"}, "sim_slot": {"type": "integer", "nullable": true}, "subscription_id": {"type": "integer", "nullable": true}, "carrier": {"type": "string", "nullable": true}, "timestamp_ms": {"type": "integer"}, "created_at_ms": {"type": "integer"}, "updated_at_ms": {"type": "integer"}, "sent_result_code": {"type": "integer", "nullable": true}, "delivery_result_code": {"type": "integer", "nullable": true}, "error": {"type": "string"}, "segments": {"type": "integer"}}},
+      "MessageList": {"type": "object", "properties": {"messages": {"type": "array", "items": {"$ref": "#/components/schemas/Message"}}, "total": {"type": "integer"}, "limit": {"type": "integer"}, "offset": {"type": "integer"}}},
+      "SendRequest": {"type": "object", "required": ["to", "body"], "properties": {"to": {"type": "string", "description": "Destination number (E.164 or short code)"}, "body": {"type": "string", "maxLength": 16000}, "simSlot": {"type": "integer", "description": "Optional SIM slot index for dual-SIM devices"}}}
+    }
+  }
+}
