@@ -50,6 +50,13 @@ A self-hosted SMS gateway for Android with a Rust core — the same core job as
 
 1. Build (see [docs/BUILD.md](docs/BUILD.md)) or use the APKs in `dist/`.
 2. Install on the phone, grant SMS + Phone permissions, press **Start**.
+   - **Android 13+ sideloaded install:** Android may grey out the **SMS**
+     permission ("Restricted setting") for apps installed from an APK file —
+     this gates **both** receiving (`RECEIVE_SMS`) and sending (`SEND_SMS`).
+     Fix: *Settings → Apps → SMS Gateway → ⋮ (top-right) → Allow restricted
+     settings* (authenticate), then *Permissions → SMS → Allow*. Installing
+     via `adb install smsgateway-release.apk` usually avoids both this
+     grey-out and Play Protect's sideload block.
 3. Copy username/password (or token) from the app.
 4. Enable the interfaces you want clients to use (Wi-Fi is on by default;
    VPNs like Tailscale/ZeroTier are off until you enable them).
