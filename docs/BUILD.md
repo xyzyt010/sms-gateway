@@ -117,9 +117,54 @@ cp android/keystore.properties.example android/keystore.properties
   app itself opens; there is no telemetry-capable dependency in the tree.
   Re-check with `cargodeny`/`cargo audit` if you like — nothing here phones home.
 
+## Installing on the phone (Play Protect block)
+
+This app declares SMS permissions (`RECEIVE_SMS`, `READ_SMS`) because that is
+what an SMS gateway does. Google Play Protect automatically **hard-blocks**
+APKs that come from *internet-sideloading sources* (phone browsers, messaging
+apps, file managers) and declare any of `RECEIVE_SMS`, `READ_SMS`,
+notification-listener or accessibility permissions. The dialog says:
+
+> App blocked to protect your device
+> This app can request access to sensitive data. This can increase the risk of
+> identity theft or financial fraud.
+
+It only offers *OK/Got it* — there is no *Install anyway*, and no app-side
+change can remove the block without removing SMS functionality. The protection
+is active in select markets. **Installing over ADB is not internet-sideloading
+and bypasses this block.** Use `./scripts/install-adb.sh` from the repo root,
+or manually:
+
+```bash
+adb install -r dist/smsgateway-release.apk
+# debug build (package net.localgateway.debug):
+adb install -r dist/smsgateway-debug.apk
+```
+
+- **USB:** enable *Developer options → USB debugging*, connect the phone,
+  accept the *Allow USB debugging* prompt, then run the command.
+- **Wireless debugging (Android 11+, no cable):** *Developer options →
+  Wireless debugging → Pair device with pairing code*, then
+  `adb pair <ip>:<pairing-port> <code>`, `adb connect <ip>:<debug-port>`, and
+  run `./scripts/install-adb.sh`.
+- **If ADB install is rejected by on-device verification**, rerun with
+  `./scripts/install-adb.sh --disable-verifier` (temporarily sets
+  `verifier_verify_adb_installs=0` and restores the previous value afterwards),
+  or temporarily turn off *Scan apps with Play Protect* in the Play Store,
+  install, then turn it back on.
+- **Do not** try to work around the block by disabling Play Protect for a
+  browser download — it is a per-source policy block and may still refuse.
+  Download the APK to a computer (or build it) and install over ADB.
+- **After install:** open the app → *Settings → Permissions → Grant
+  permissions*. On Android 13+ if SMS/call/call-log permissions are greyed out
+  under *Restricted settings*: *Settings → Apps → SMS Gateway → ⋮ → Allow
+  restricted settings*, then grant them. Installing over ADB usually avoids
+  this grey-out too.
+
 ## On-device test checklist (please run through this)
 
-0. Fresh install: tapping the app icon opens the UI immediately with **no**
+0. Fresh install **over ADB** (`./scripts/install-adb.sh`; see above): tapping
+   the app icon opens the UI immediately with **no**
    permission prompts and no crash (dark theme by default). Switch tabs
    Gateway / Settings / Logs and toggle *Settings → Appearance → Dark theme*
    off/on to confirm the light theme. Pressing **Grant permissions** shows

@@ -68,13 +68,40 @@ same core job as "SMS Gateway for Android", but **completely local**:
 
 ## Quick start
 
+> ### ⚠ Play Protect blocks installing the APK from a phone browser
+>
+> If the phone shows **“App blocked to protect your device — This app can
+> request access to sensitive data. This can increase the risk of identity
+> theft or financial fraud.”** with only an *OK/Got it* button, that is Google
+> Play Protect's **hard block** for APKs downloaded through
+> browsers/messaging apps/file managers that declare SMS permissions
+> (`RECEIVE_SMS`/`READ_SMS`). There is no “Install anyway” for this block and
+> it cannot be fixed inside the APK — the gateway needs those permissions.
+> It is not a malware finding; it is a source+permission policy block active
+> in select markets.
+>
+> **Install over ADB instead** (USB, or Android 11+ wireless debugging). ADB
+> installs are not “internet-sideloading”, so this block does not apply:
+>
+> ```bash
+> ./scripts/install-adb.sh                              # default: dist/smsgateway-release.apk
+> # or manually:
+> adb install -r smsgateway-release.apk
+> ```
+>
+> Wireless debugging (`adb pair` / `adb connect`), the
+> `verifier_verify_adb_installs` fallback and troubleshooting are in
+> [docs/BUILD.md](docs/BUILD.md#installing-on-the-phone-play-protect-block).
+
 1. Download the latest APKs from
-   [Releases](https://github.com/xyzyt010/sms-gateway/releases/latest) (or
-   build with [docs/BUILD.md](docs/BUILD.md) / use `dist/` after building).
+   [Releases](https://github.com/xyzyt010/sms-gateway/releases/latest) **onto
+   a computer** (not via the phone browser), or build with
+   [docs/BUILD.md](docs/BUILD.md) / use `dist/` after building.
    **Use v1.0.1 or newer** — the v1.0.0 APKs crashed on launch because of a
    JNI function-table bug; v1.0.1 fixes it. The app opens with no permissions
    granted and does not prompt on launch.
-2. Install on the phone, open *Settings → Permissions → Grant permissions*
+2. Install with `./scripts/install-adb.sh` (or `adb install -r <apk>`) as
+   above, then open *Settings → Permissions → Grant permissions*
    (or press **Start Gateway**, which asks for them), grant SMS + Phone
    permissions plus the optional call permissions (*Place calls*,
    *Answer / end calls*, *Caller ID + call history*) and *Read SMS history*
@@ -89,10 +116,10 @@ same core job as "SMS Gateway for Android", but **completely local**:
      still relays call events and places/answers/rejects/ends calls.
    - **Android 13+ sideloaded install:** Android may grey out the **SMS**
      and **call log / call** permissions ("Restricted setting") for apps
-     installed from an APK file. Fix: *Settings → Apps → SMS Gateway → ⋮
-     (top-right) → Allow restricted settings* (authenticate), then grant the
-     permissions. Installing via `adb install smsgateway-release.apk` usually
-     avoids both this grey-out and Play Protect's sideload block.
+     installed from an APK file/package installer. Fix: *Settings → Apps →
+     SMS Gateway → ⋮ (top-right) → Allow restricted settings* (authenticate),
+     then grant the permissions. Installing over ADB usually avoids both
+     this grey-out and Play Protect's internet-sideload block.
 3. Copy username/password (or token) from the app.
 4. Enable the interfaces you want clients to use (Wi-Fi is on by default;
    VPNs like Tailscale/ZeroTier are off until you enable them).
@@ -127,6 +154,7 @@ curl -k -u user-xxxx:'password' https://192.168.1.50:8080/api/v1/calls
 | `clients/linux/` | Linux integration example |
 | `docs/` | Build, security, networking, API docs |
 | `scripts/build-android.sh` | One-shot reproducible build (Rust ABIs + tests + APKs) |
+| `scripts/install-adb.sh` | Installs the APK over ADB (bypasses Play Protect's browser-sideload block) |
 | `scripts/test-jni.sh` | Host-JVM test of the real JNI exports (`scripts/jni-host/NativeBridge.java`) |
 | `dist/` | Built APKs (after running the build script) |
 
