@@ -129,11 +129,42 @@ notification-listener or accessibility permissions. The dialog says:
 > This app can request access to sensitive data. This can increase the risk of
 > identity theft or financial fraud.
 
-It only offers *OK/Got it* — there is no *Install anyway*, and no app-side
-change can remove the block without removing SMS functionality. The protection
-is active in select markets. **Installing over ADB is not internet-sideloading
-and bypasses this block.** Use `./scripts/install-adb.sh` from the repo root,
-or manually:
+It only offers *OK/Got it* — there is no *Install anyway*. Google's rule
+triggers on the declared permission alone: receiving SMS requires
+`RECEIVE_SMS` (AOSP even delivers the default-SMS-app `SMS_DELIVER` broadcast
+only to receivers holding it), so **no APK-side change can remove the block
+while keeping SMS functionality**. Every SMS gateway distributed outside Play
+hits the same block in affected markets. There are two practical install
+routes:
+
+### Option A — on the phone: pause Play Protect scanning for the install
+
+1. Open the **Google Play Store** app → tap your **profile picture** →
+   **Play Protect** → tap the **gear icon** (top right).
+2. Turn off **“Scan apps with Play Protect”** (and “Improve harmful app
+   detection” if shown).
+3. Go back and open the downloaded APK again → **Install**.
+4. **Immediately re-enable “Scan apps with Play Protect”.**
+5. Open the app → *Settings → Permissions → Grant permissions*. On Android 13+
+   if SMS/call/call-log permissions are greyed out: *Settings → Apps → SMS
+   Gateway (Local) → ⋮ → Allow restricted settings*, then grant them again.
+
+Notes:
+- Only install an APK you trust (this repo's release or your own build, check
+  the SHA-256 in the release notes), install nothing else while scanning is
+  off, and turn it back on right after.
+- **Android 16:** if *Settings → Security & privacy → Advanced Protection* is
+  on, it blocks installs from outside stores and keeps Play Protect on — turn
+  it off temporarily (PIN required), install, then turn it back on.
+- **Play Protect hard-enforced:** on a few devices/regions the toggle has no
+  effect. Use Option B or C instead.
+- **Xiaomi/HyperOS/OPPO/vivo:** also allow *Install unknown apps* for the
+  browser/Files app and dismiss any OEM scanner prompt.
+
+### Option B — install over ADB (no Play Protect toggle)
+
+ADB installs are not “internet-sideloading”, so this block does not apply. Use
+`./scripts/install-adb.sh` from the repo root, or manually:
 
 ```bash
 adb install -r dist/smsgateway-release.apk
@@ -149,22 +180,33 @@ adb install -r dist/smsgateway-debug.apk
   run `./scripts/install-adb.sh`.
 - **If ADB install is rejected by on-device verification**, rerun with
   `./scripts/install-adb.sh --disable-verifier` (temporarily sets
-  `verifier_verify_adb_installs=0` and restores the previous value afterwards),
-  or temporarily turn off *Scan apps with Play Protect* in the Play Store,
-  install, then turn it back on.
-- **Do not** try to work around the block by disabling Play Protect for a
-  browser download — it is a per-source policy block and may still refuse.
-  Download the APK to a computer (or build it) and install over ADB.
-- **After install:** open the app → *Settings → Permissions → Grant
-  permissions*. On Android 13+ if SMS/call/call-log permissions are greyed out
-  under *Restricted settings*: *Settings → Apps → SMS Gateway → ⋮ → Allow
-  restricted settings*, then grant them. Installing over ADB usually avoids
-  this grey-out too.
+  `verifier_verify_adb_installs=0` and restores the previous value afterwards).
+
+### Option C — no computer, no Play Protect toggle
+
+Install **Shizuku** from the Play Store, start it via wireless debugging, and
+install the APK through a shell-based installer such as **InstallerX**
+(`pm install` runs as the ADB shell user, which is not an internet-sideloading
+source).
+
+### Long term
+
+Google Play does not allow SMS-gateway apps (SMS permissions are reserved for
+the default SMS app), and the Play Protect block is a permission rule rather
+than a malware verdict, so appeals rarely change it. Browser-download installs
+therefore keep needing Option A until a store/allowlisted distribution exists.
+
+### After install (all options)
+
+Open the app → *Settings → Permissions → Grant permissions*. On Android 13+ if
+SMS/call/call-log permissions are greyed out under *Restricted settings*:
+*Settings → Apps → SMS Gateway (Local) → ⋮ → Allow restricted settings*, then
+grant them. Installing over ADB usually avoids this grey-out.
 
 ## On-device test checklist (please run through this)
 
-0. Fresh install **over ADB** (`./scripts/install-adb.sh`; see above): tapping
-   the app icon opens the UI immediately with **no**
+0. Fresh install (paused Play Protect scanning or `./scripts/install-adb.sh`;
+   see above): tapping the app icon opens the UI immediately with **no**
    permission prompts and no crash (dark theme by default). Switch tabs
    Gateway / Settings / Logs and toggle *Settings → Appearance → Dark theme*
    off/on to confirm the light theme. Pressing **Grant permissions** shows

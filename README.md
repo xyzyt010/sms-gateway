@@ -68,40 +68,52 @@ same core job as "SMS Gateway for Android", but **completely local**:
 
 ## Quick start
 
-> ### ⚠ Play Protect blocks installing the APK from a phone browser
+> ### ⚠ If Play Protect says “App blocked to protect your device”
 >
-> If the phone shows **“App blocked to protect your device — This app can
-> request access to sensitive data. This can increase the risk of identity
-> theft or financial fraud.”** with only an *OK/Got it* button, that is Google
-> Play Protect's **hard block** for APKs downloaded through
+> The dialog with only an *OK* button (“This app can request access to
+> sensitive data. This can increase the risk of identity theft or financial
+> fraud.”) is Google Play Protect's rule for APKs downloaded through phone
 > browsers/messaging apps/file managers that declare SMS permissions
-> (`RECEIVE_SMS`/`READ_SMS`). There is no “Install anyway” for this block and
-> it cannot be fixed inside the APK — the gateway needs those permissions.
-> It is not a malware finding; it is a source+permission policy block active
-> in select markets.
+> (`RECEIVE_SMS`/`READ_SMS`). Every SMS gateway hits this in affected markets
+> (India, Brazil, Singapore, Thailand, Malaysia, …). It is **not** a malware
+> verdict and **cannot be removed inside the APK** — receiving SMS requires
+> `RECEIVE_SMS` (even Android's default-SMS-app path requires it).
 >
-> **Install over ADB instead** (USB, or Android 11+ wireless debugging). ADB
-> installs are not “internet-sideloading”, so this block does not apply:
+> **Fix it on the phone (~1 minute):**
+> 1. Open **Google Play Store** → tap your **profile picture** → **Play
+>    Protect** → tap the **gear icon** (top right).
+> 2. Turn off **“Scan apps with Play Protect”** (and “Improve harmful app
+>    detection” if shown).
+> 3. Go back and open the downloaded APK again → **Install**.
+> 4. **Immediately turn “Scan apps with Play Protect” back on.**
+> 5. Open the app → *Settings → Permissions → Grant permissions*. If SMS/call
+>    permissions are greyed out: *Settings → Apps → SMS Gateway (Local) → ⋮ →
+>    Allow restricted settings*, then grant them again.
 >
-> ```bash
-> ./scripts/install-adb.sh                              # default: dist/smsgateway-release.apk
-> # or manually:
-> adb install -r smsgateway-release.apk
-> ```
+> On **Android 16**, also check *Settings → Security & privacy → Advanced
+> Protection*: if it is on, turn it off temporarily (PIN required), install,
+> then turn it back on. On **Xiaomi/HyperOS/OPPO/vivo**, allow *Install unknown
+> apps* for the browser/Files app and dismiss any OEM scanner prompt as well.
+> Only install APKs from this repository (or your own build), verify the
+> SHA-256 in the release notes, install nothing else while scanning is paused,
+> and re-enable scanning right away.
 >
-> Wireless debugging (`adb pair` / `adb connect`), the
-> `verifier_verify_adb_installs` fallback and troubleshooting are in
+> **Alternative (no Play Protect toggle):** install over ADB — USB, or Android
+> 11+ wireless debugging — with `./scripts/install-adb.sh` (or
+> `adb install -r smsgateway-release.apk`). ADB installs are not
+> “internet-sideloading”, so this block does not apply. Details, wireless
+> debugging and the verification fallback:
 > [docs/BUILD.md](docs/BUILD.md#installing-on-the-phone-play-protect-block).
 
 1. Download the latest APKs from
-   [Releases](https://github.com/xyzyt010/sms-gateway/releases/latest) **onto
-   a computer** (not via the phone browser), or build with
-   [docs/BUILD.md](docs/BUILD.md) / use `dist/` after building.
+   [Releases](https://github.com/xyzyt010/sms-gateway/releases/latest) (on the
+   phone is fine — use the Play Protect steps above if it blocks), or build
+   with [docs/BUILD.md](docs/BUILD.md) / use `dist/` after building.
    **Use v1.0.1 or newer** — the v1.0.0 APKs crashed on launch because of a
    JNI function-table bug; v1.0.1 fixes it. The app opens with no permissions
    granted and does not prompt on launch.
-2. Install with `./scripts/install-adb.sh` (or `adb install -r <apk>`) as
-   above, then open *Settings → Permissions → Grant permissions*
+2. Install the APK (Play Protect steps above, or `./scripts/install-adb.sh`),
+   then open *Settings → Permissions → Grant permissions*
    (or press **Start Gateway**, which asks for them), grant SMS + Phone
    permissions plus the optional call permissions (*Place calls*,
    *Answer / end calls*, *Caller ID + call history*) and *Read SMS history*
